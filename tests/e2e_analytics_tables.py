@@ -39,12 +39,22 @@ def table_for(ts_us):
     return f"analytics_{APP}.events_" + datetime.fromtimestamp(ts_us / 1e6, IST).strftime("%Y%m%d")
 
 
+def by_index(found):
+    # Event schema v2 (TBL-020): every scalar is text, so order by the number, not the string.
+    return sorted(found, key=lambda r: int(r["batch_event_index"]))
+
+
 def rows(ts_us, **filter):
-    return list(DB[table_for(ts_us)].find(filter).sort("batch_event_index", 1))
+    return by_index(DB[table_for(ts_us)].find(filter))
 
 
 def param(row, key):
-    return next((e["value"] for e in row["event_params"] if e["key"] == key), None)
+    # v2: event_params is one entry of fixed keys, values as text (or null).
+    return (row.get("event_params") or [{}])[0].get(key)
+
+
+def prop(row, key):
+    return (row.get("user_properties") or [{}])[0].get(key)
 
 
 inst = f"inst-{RUN}"
@@ -106,16 +116,19 @@ check("[TBL-002] records have all sub-fields", all(set(row["device"]) >= {"categ
       and set(row["geo"]) == {"continent", "sub_continent", "country", "region", "city", "metro"}
       and set(row["app_info"]) == {"id", "version", "install_store", "DM_app_id", "install_source"} for row in all_rows))
 cart = by.get("add_to_cart", {})
-check("[TBL-003] typed values: exactly one field set",
-      param(cart, "price") == {"string_value": None, "int_value": None, "float_value": None, "double_value": 10.5}
-      and param(cart, "qty")["int_value"] == 2 and param(cart, "name")["string_value"] == "x" and param(cart, "flag")["int_value"] == 1, cart.get("event_params"))
-check("[ANA-001] reserved-prefix custom parameter dropped, automatic kept", param(cart, "ga_custom") is None and param(cart, "DM_screen")["string_value"] == "HomePage")
+check("[TBL-020] params: one entry of fixed keys, every value text",
+      len(cart.get("event_params", [])) == 1 and param(cart, "price") == "10.5" and param(cart, "qty") == "2" and param(cart, "name") == "x" and param(cart, "flag") == "1"
+      and all(v is None or isinstance(v, str) for v in cart["event_params"][0].values()), cart.get("event_params"))
+keys = DB.analytics_param_keys.find_one({"_id": f"analytics_{APP}"}) or {}
+check("[TBL-020] every row carries the dataset's fixed keys, in registry order",
+      all(list(r["event_params"][0])[:len(keys.get("event_params", []))] == keys.get("event_params") for r in all_rows) and {"price", "qty", "DM_screen"} <= set(keys.get("event_params", [])), keys)
+check("[ANA-001] reserved-prefix custom parameter dropped, automatic kept", "ga_custom" not in cart["event_params"][0] and param(cart, "DM_screen") == "HomePage")
 check("[TBL-002] event_date / platform / stream_id", cart.get("event_date") == table[-8:] and cart.get("platform") == "IOS" and cart.get("stream_id") == f"{APP}:ios", cart.get("event_date"))
 check("[TBL-005] user fields: id, pseudo id, first touch, property with set time, privacy",
-      cart.get("user_id") == f"user-{RUN}" and cart.get("user_pseudo_id") == pseudo and cart.get("user_first_touch_timestamp") == t0 - 3_600_000_000
-      and cart["user_properties"][0]["value"]["set_timestamp_micros"] == t0 - 10 and cart["privacy_info"]["ads_storage"] == "No", cart.get("user_properties"))
+      cart.get("user_id") == f"user-{RUN}" and cart.get("user_pseudo_id") == pseudo and cart.get("user_first_touch_timestamp") == str(t0 - 3_600_000_000)
+      and len(cart["user_properties"]) == 1 and prop(cart, "city") == "Ahmedabad" and cart["privacy_info"]["ads_storage"] == "No", cart.get("user_properties"))
 check("[TBL-006] device record and Apple marketing name", cart["device"]["mobile_marketing_name"] == "iPhone 15 Pro Max"
-      and cart["device"]["operating_system_version"] == "iOS 18.1" and cart["device"]["time_zone_offset_seconds"] == 19800, cart.get("device"))
+      and cart["device"]["operating_system_version"] == "iOS 18.1" and cart["device"]["time_zone_offset_seconds"] == "19800", cart.get("device"))
 check("[TBL-006] geo from trusted CDN headers", cart["geo"]["country"] == "India" and cart["geo"]["continent"] == "Asia" and cart["geo"]["region"] == "Gujarat", cart.get("geo"))
 check("[TBL-006] app_info", cart["app_info"]["DM_app_id"] == APP and cart["app_info"]["install_store"] == "App Store", cart.get("app_info"))
 camp = by.get("campaign_details", {})
@@ -127,20 +140,20 @@ check("[TBL-007] first-touch traffic_source and last-click channel group",
 purchases = [r for r in all_rows if r["event_name"] == "purchase"]
 first = purchases[0] if purchases else {}
 check("[TBL-008] ecommerce record and USD conversion",
-      first.get("ecommerce", {}).get("purchase_revenue") == 300 and first["ecommerce"]["purchase_revenue_in_usd"] == 3.6
-      and first["ecommerce"]["tax_value"] == 10 and first["ecommerce"]["total_item_quantity"] == 3 and first["ecommerce"]["unique_items"] == 1
-      and first["event_value_in_usd"] == 3.6, first.get("ecommerce"))
-check("[TBL-008] items mapped with revenue and item_params", first.get("items", [{}])[0].get("item_revenue") == 300
-      and first["items"][0]["item_params"][0]["key"] == "shelf" and cart["items"][0]["quantity"] == 1, first.get("items"))
+      first.get("ecommerce", {}).get("purchase_revenue") == "300" and first["ecommerce"]["purchase_revenue_in_usd"] == "3.6"
+      and first["ecommerce"]["tax_value"] == "10" and first["ecommerce"]["total_item_quantity"] == "3" and first["ecommerce"]["unique_items"] == "1"
+      and first["event_value_in_usd"] == "3.6", first.get("ecommerce"))
+check("[TBL-008] items mapped with revenue and item_params", first.get("items", [{}])[0].get("item_revenue") == "300"
+      and len(first["items"][0]["item_params"]) == 1 and "shelf" in first["items"][0]["item_params"][0] and cart["items"][0]["quantity"] == "1", first.get("items"))
 check("[TBL-005] user_ltv accumulates purchases in the property currency",
-      [r["user_ltv"]["revenue"] for r in purchases] == [300, 350] and purchases[1]["user_ltv"]["currency"] == "INR", [r.get("user_ltv") for r in purchases])
+      [r["user_ltv"]["revenue"] for r in purchases] == ["300", "350"] and purchases[1]["user_ltv"]["currency"] == "INR", [r.get("user_ltv") for r in purchases])
 check("[TBL-008] non-ecommerce events have ecommerce = null", by.get("session_start", {}).get("ecommerce") is None)
 ad = by.get("ad_impression", {})
-check("[TBL-009] publisher for ad_impression", (ad.get("publisher") or {}).get("ad_revenue_in_usd") == 0.5 and cart.get("publisher") is None, ad.get("publisher"))
+check("[TBL-009] publisher for ad_impression", (ad.get("publisher") or {}).get("ad_revenue_in_usd") == "0.5" and cart.get("publisher") is None, ad.get("publisher"))
 check("[TBL-010] bundle sequence, batch index, previous timestamp, server offset",
-      all(r["event_bundle_sequence_id"] == 7 for r in all_rows) and [r["batch_event_index"] for r in all_rows] == list(range(7))
-      and cart["event_previous_timestamp"] == t0 - 50 and cart["event_server_timestamp_offset"] >= 1_000_000, [r["batch_event_index"] for r in all_rows])
-check("[TBL-010] is_active_user", by["user_engagement"]["is_active_user"] is True and cart["is_active_user"] is False)
+      all(r["event_bundle_sequence_id"] == "7" for r in all_rows) and [r["batch_event_index"] for r in all_rows] == [str(i) for i in range(7)]
+      and cart["event_previous_timestamp"] == str(t0 - 50) and int(cart["event_server_timestamp_offset"]) >= 1_000_000, [r["batch_event_index"] for r in all_rows])
+check("[TBL-010] is_active_user", by["user_engagement"]["is_active_user"] == "true" and cart["is_active_user"] == "false")
 
 # Idempotency
 again = upload(body)
@@ -158,12 +171,12 @@ check("[TBL-011] users_ and pseudonymous_users_ snapshots",
 cookieless = {**body, "batchId": f"c-{RUN}", "privacyInfo": {"analyticsStorage": "No"}, "events": [{"name": "page_view", "timestampMicros": str(now_us())}]}
 r = upload(cookieless)
 row = DB[table].find_one({"_id": f"c-{RUN}:0"})
-check("[TBL-005] analytics_storage = No: no ids, no properties", r.ok and row is not None and row["user_pseudo_id"] is None and row["user_id"] is None and row["user_properties"] == [], row)
+check("[TBL-005] analytics_storage = No: no ids, no properties", r.ok and row is not None and row["user_pseudo_id"] is None and row["user_id"] is None and all(v is None for v in row["user_properties"][0].values()), row)
 
 # Debug
 r = upload({**body, "batchId": f"d-{RUN}", "debug": True, "events": [{"name": "debug_probe", "timestampMicros": str(now_us())}]})
 row = DB[table].find_one({"_id": f"d-{RUN}:0"})
-check("[ANA-009, TBL-010] debug uploads carry debug_mode = 1", row is not None and param(row, "debug_mode")["int_value"] == 1, row and row.get("event_params"))
+check("[ANA-009, TBL-010] debug uploads carry debug_mode = 1", row is not None and param(row, "debug_mode") == "1", row and row.get("event_params"))
 
 # Web
 web_ctx = {"appId": APP, "installationId": f"web-{RUN}", "platform": "web"}
@@ -171,7 +184,7 @@ r = upload({"context": web_ctx, "batchId": f"w-{RUN}", "pageId": "123", "device"
             "events": [{"name": "page_view", "timestampMicros": str(now_us()), "params": [p("page_location", stringValue="https://shop.dmart.in/cart")]}]})
 row = DB[table].find_one({"_id": f"w-{RUN}:0"})
 check("[TBL-006] web rows: WEB platform, no app_info, hostname, web_info", row is not None and row["platform"] == "WEB" and row["app_info"] is None
-      and row["event_dimensions"]["hostname"] == "shop.dmart.in" and row["device"]["web_info"]["browser"] == "Chrome" and row["batch_page_id"] == 123, row)
+      and row["event_dimensions"]["hostname"] == "shop.dmart.in" and row["device"]["web_info"]["browser"] == "Chrome" and row["batch_page_id"] == "123", row)
 
 # Validation at batch level
 r = upload({"context": ctx, "events": [{"name": "e", "timestampMicros": str(now_us())}] * 501})
@@ -208,7 +221,7 @@ request_pb = ld(1, context_pb) + ld(2, f"g-{RUN}".encode()) + ld(14, event_pb)
 frame = b"\x00" + len(request_pb).to_bytes(4, "big") + request_pb
 r = requests.post(f"{B}/dm.sdk.v1.AnalyticsService/UploadEvents", data=frame, headers={**H, "content-type": "application/grpc-web+proto"}, timeout=30)
 row = DB[table_for(ts)].find_one({"_id": f"g-{RUN}:0"})
-check("[ANA-010, WIRE-001] gRPC-Web binary upload keeps int vs double", row is not None and param(row, "qty")["int_value"] == 2 and param(row, "price")["double_value"] == 2.5, (r.headers.get("grpc-status"), row))
+check("[ANA-010, WIRE-001] gRPC-Web binary upload keeps int vs double", row is not None and param(row, "qty") == "2" and param(row, "price") == "2.5", (r.headers.get("grpc-status"), row))
 
 # Old /events format → same tables (TBL-004, TBL-013)
 old = {"app_id": APP, "batch_id": f"o-{RUN}", "installation_id": f"old-{RUN}", "instance_id": f"old-{RUN}", "screen_name": "Home",
@@ -216,13 +229,13 @@ old = {"app_id": APP, "batch_id": f"o-{RUN}", "installation_id": f"old-{RUN}", "
        "events": [{"name": "screen_view", "timestamp_ms": int(time.time() * 1000), "session_id": "abc", "params": {"screen_name": "Cart", "screen_class": "CartVC", "previous_screen_name": "Home"}},
                   {"name": "add_to_cart", "timestamp_ms": int(time.time() * 1000), "session_id": "abc", "params": {"price": 10.5, "qty": 2, "items": [{"item_id": "A", "price": 5}]}}]}
 r = requests.post(B + "/events", json=old, headers=H, timeout=30)
-olds = list(DB[table].find({"user_pseudo_id": f"old-{RUN}"}).sort("batch_event_index", 1))
+olds = by_index(DB[table].find({"user_pseudo_id": f"old-{RUN}"}))
 sv = olds[0] if olds else {}
 check("[TBL-013] old /events format still answers accepted and lands in the tables", r.ok and r.json().get("accepted") is True and len(olds) == 2, r.text[:200])
-check("[TBL-004] old parameter names become GA4 names", param(sv, "DM_screen") == {"string_value": "Cart", "int_value": None, "float_value": None, "double_value": None}
-      and param(sv, "screen_name") is None and param(sv, "DM_previous_screen")["string_value"] == "Home" and param(sv, "ga_session_id")["int_value"] is not None
-      and param(sv, "DM_event_origin")["string_value"] == "auto", sv.get("event_params"))
-check("[TBL-003] old JSON numbers: whole → int_value, other → double_value", olds and param(olds[1], "qty")["int_value"] == 2 and param(olds[1], "price")["double_value"] == 10.5 and olds[1]["items"][0]["item_id"] == "A")
+check("[TBL-004] old parameter names become GA4 names", param(sv, "DM_screen") == "Cart"
+      and param(sv, "screen_name") is None and param(sv, "DM_previous_screen") == "Home" and (param(sv, "ga_session_id") or "").isdigit()
+      and param(sv, "DM_event_origin") == "auto", sv.get("event_params"))
+check("[TBL-003] old JSON numbers keep their text form", olds and param(olds[1], "qty") == "2" and param(olds[1], "price") == "10.5" and olds[1]["items"][0]["item_id"] == "A")
 
 # Migration of old event_data batches (TBL-013)
 legacy_id = f"m-{RUN}"

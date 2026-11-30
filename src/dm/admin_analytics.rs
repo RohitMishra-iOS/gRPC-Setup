@@ -49,19 +49,13 @@ fn tz(query: &RangeQuery) -> Result<String, Response> {
 
 /// The typed value of event parameter `key` (whichever of the four fields is set).
 pub fn param(key: &str) -> Bson {
-    Bson::Document(doc! { "$let": {
-        "vars": { "p": { "$first": { "$filter": { "input": { "$ifNull": ["$event_params", []] }, "as": "p", "cond": { "$eq": ["$$p.key", key] } } } } },
-        "in": { "$ifNull": ["$$p.value.string_value", "$$p.value.int_value", "$$p.value.double_value", "$$p.value.float_value"] },
-    }})
+    // event schema v2 (`event_params[0].<key>`, text) or the GA4 layout (dm-specs TBL-020)
+    super::analytics::v2::param(key)
 }
 
 /// `event_params` as a plain `{key: value}` object (the console's params view).
 fn params_object() -> Bson {
-    Bson::Document(doc! { "$arrayToObject": { "$map": {
-        "input": { "$ifNull": ["$event_params", []] },
-        "as": "p",
-        "in": { "k": "$$p.key", "v": { "$ifNull": ["$$p.value.string_value", "$$p.value.int_value", "$$p.value.double_value", "$$p.value.float_value"] } },
-    }}})
+    super::analytics::v2::params_object("event_params")
 }
 
 fn uid() -> Bson {
@@ -70,7 +64,7 @@ fn uid() -> Bson {
 
 /// event_timestamp (µs) → epoch ms.
 fn ms() -> Bson {
-    Bson::Document(doc! { "$toLong": { "$divide": ["$event_timestamp", 1000] } })
+    Bson::Document(doc! { "$toLong": { "$divide": [super::analytics::v2::long("$event_timestamp"), 1000] } })
 }
 
 fn model() -> Bson {
@@ -82,7 +76,7 @@ fn model() -> Bson {
 async fn rows(state: &AppState, app_id: &str, from: DateTime, zone: Option<&str>, extra: Document, stages: Vec<Document>) -> Result<Vec<Document>, Response> {
     let from_ms = from.timestamp_millis();
     let names = tables::event_tables_since(app_id, from_ms, state.config.analytics.timezone);
-    let mut first = doc! { "event_timestamp": { "$gte": from_ms * 1000 } };
+    let mut first = super::analytics::v2::timestamp_range(from_ms * 1000, None);
     first.extend(extra);
     let mut fields = doc! { "uid": uid(), "ms": ms() };
     if let Some(zone) = zone {
@@ -122,7 +116,7 @@ fn totals_group() -> Document {
         "users": { "$addToSet": "$uid" },
         "sessions": { "$sum": { "$cond": [{ "$eq": ["$event_name", "session_start"] }, 1, 0] } },
         "new_users": { "$sum": { "$cond": [{ "$in": ["$event_name", ["first_open", "first_visit"]] }, 1, 0] } },
-        "engagement_ms": { "$sum": { "$cond": [{ "$eq": ["$event_name", "user_engagement"] }, { "$ifNull": [param("engagement_time_msec"), 0] }, 0] } },
+        "engagement_ms": { "$sum": { "$cond": [{ "$eq": ["$event_name", "user_engagement"] }, { "$ifNull": [super::analytics::v2::num(param("engagement_time_msec")), 0] }, 0] } },
     }
 }
 
@@ -240,12 +234,8 @@ fn stream_projection() -> Document {
         "device_model": model(),
         "os_version": "$device.operating_system_version",
         "platform": 1,
-        "user_properties": { "$arrayToObject": { "$map": {
-            "input": { "$ifNull": ["$user_properties", []] },
-            "as": "p",
-            "in": { "k": "$$p.key", "v": { "$ifNull": ["$$p.value.string_value", "$$p.value.int_value", "$$p.value.double_value", "$$p.value.float_value"] } },
-        }}},
-        "debug": { "$eq": [param("debug_mode"), 1] },
+        "user_properties": super::analytics::v2::params_object("user_properties"),
+        "debug": { "$in": [param("debug_mode"), [1, "1", true, "true"]] },
     }
 }
 
@@ -263,14 +253,12 @@ pub async fn event_detail(State(state): State<AppState>, Path((app_id, name)): P
             { "$project": { "_id": 0, "count": 1, "users": { "$size": "$users" } } },
         ],
         "params": [
-            { "$unwind": "$event_params" },
+            { "$project": { "kv": super::analytics::v2::params_pairs_expr("event_params") } },
+            { "$unwind": "$kv" },
             { "$group": {
                 "_id": {
-                    "k": "$event_params.key",
-                    "v": { "$convert": {
-                        "input": { "$ifNull": ["$event_params.value.string_value", "$event_params.value.int_value", "$event_params.value.double_value", "$event_params.value.float_value"] },
-                        "to": "string", "onError": "(object)", "onNull": "null",
-                    }},
+                    "k": "$kv.k",
+                    "v": { "$convert": { "input": "$kv.v", "to": "string", "onError": "(object)", "onNull": "null" } },
                 },
                 "count": { "$sum": 1 },
             }},

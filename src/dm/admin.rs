@@ -73,6 +73,8 @@ pub fn router(state: AppState) -> Router<AppState> {
         .route("/analytics/:app_id/tables/:table/export", get(super::analytics::export::export))
         .route("/analytics/:app_id/migrate-legacy", post(super::analytics::export::migrate_legacy))
         .route("/analytics/migrate-dm-keys", post(super::analytics::rename::migrate_now))
+        .route("/analytics/migrate-event-schema-v2", post(super::analytics::v2::migrate_now))
+        .route("/analytics/:app_id/param-keys", get(super::analytics::v2::param_keys))
         .route("/messaging/uninstall-check", get(super::uninstall::status).post(super::uninstall::run_now))
         .route("/analytics/schema/:kind", get(super::analytics::export::schema))
         .route("/crashlytics/:app_id/trend", get(analytics::crashlytics_trend))

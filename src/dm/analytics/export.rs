@@ -222,9 +222,56 @@ fn user_schema(id_field: &str) -> Json {
     ])
 }
 
-pub async fn schema(Path(kind): Path<String>) -> ApiResult {
+/// The events schema as stored (event schema v2, TBL-020): every scalar is STRING, and
+/// event_params / user_properties / items.item_params are one repeated record of the app's fixed keys.
+pub fn events_schema_v2(keys: &super::v2::Keys) -> Json {
+    fn strings_only(f: &Json) -> Json {
+        let mut f = f.clone();
+        if let Some(children) = f.get("fields").and_then(Json::as_array).cloned() {
+            f["fields"] = Json::Array(children.iter().map(strings_only).collect());
+        } else if f["type"] != "RECORD" {
+            f["type"] = json!("STRING");
+        }
+        f
+    }
+    let params = |name: &str, list: &[String]| repeated(name, list.iter().map(|k| field(k, "STRING")).collect());
+    let mut top: Vec<Json> = events_schema().as_array().cloned().unwrap_or_default().iter().map(strings_only).collect();
+    for f in top.iter_mut() {
+        match f["name"].as_str() {
+            Some("event_params") => *f = params("event_params", &keys.event_params),
+            Some("user_properties") => *f = params("user_properties", &keys.user_properties),
+            Some("items") => {
+                if let Some(fields) = f["fields"].as_array_mut() {
+                    for x in fields.iter_mut() {
+                        if x["name"] == "item_params" {
+                            *x = params("item_params", &keys.item_params);
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    Json::Array(top)
+}
+
+#[derive(Deserialize)]
+pub struct SchemaQuery {
+    app_id: Option<String>,
+    /// `ga4` for the original GA4 export layout (key/value params, typed values)
+    layout: Option<String>,
+}
+
+pub async fn schema(State(state): State<AppState>, Path(kind): Path<String>, Query(q): Query<SchemaQuery>) -> ApiResult {
     let schema = match kind.as_str() {
-        "events" => events_schema(),
+        "events" if q.layout.as_deref() == Some("ga4") => events_schema(),
+        "events" => {
+            let keys = match &q.app_id {
+                Some(app) => super::v2::keys_for(&state.db, &tables::dataset(app), &[]).await.map_err(db_error)?,
+                None => super::v2::Keys { event_params: super::v2::BASE_EVENT_KEYS.iter().map(|s| s.to_string()).collect(), ..Default::default() },
+            };
+            events_schema_v2(&keys)
+        }
         "pseudonymous_users" => user_schema("pseudo_user_id"),
         "users" => user_schema("user_id"),
         _ => return Err(error(StatusCode::BAD_REQUEST, "kind must be events, pseudonymous_users or users")),
@@ -313,5 +360,22 @@ mod tests {
         assert!(checked_table("dmart-ready", "events_x").is_err());
         assert_eq!(checked_table("dmart-ready", "events_20261109").unwrap(), "analytics_dmart-ready.events_20261109");
         assert_eq!(names(&user_schema("pseudo_user_id"))[0], "pseudo_user_id");
+    }
+
+    // spec: TBL-020
+    #[test]
+    fn v2_schema_is_all_strings_with_fixed_param_keys() {
+        let keys = super::super::v2::Keys { event_params: vec!["ga_session_id".into(), "currency".into()], user_properties: vec!["membership".into()], item_params: vec!["discount_percent".into()] };
+        let s = events_schema_v2(&keys);
+        let top = s.as_array().unwrap();
+        assert_eq!(top.len(), 30);
+        let get = |n: &str| top.iter().find(|f| f["name"] == n).unwrap().clone();
+        assert_eq!(get("event_timestamp")["type"], "STRING");
+        assert_eq!(get("event_params")["mode"], "REPEATED");
+        assert_eq!(get("event_params")["fields"].as_array().unwrap().iter().map(|f| f["name"].as_str().unwrap()).collect::<Vec<_>>(), vec!["ga_session_id", "currency"]);
+        let items = get("items");
+        let ip = items["fields"].as_array().unwrap().iter().find(|f| f["name"] == "item_params").unwrap();
+        assert_eq!(ip["fields"][0]["name"], "discount_percent");
+        assert!(items["fields"].as_array().unwrap().iter().filter(|f| f["name"] != "item_params").all(|f| f["type"] == "STRING"));
     }
 }

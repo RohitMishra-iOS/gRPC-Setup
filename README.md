@@ -148,14 +148,37 @@ bq load --source_format=NEWLINE_DELIMITED_JSON analytics_dmart.events_20261109 d
 curl -X POST -H "x-admin-key: $K" "$SERVER/admin/analytics/dmart-ready/migrate-legacy?days=90"  # old event_data → tables
 ```
 
+### Event schema v2 (TBL-020): text values, fixed parameter keys
+
+From 3.3.0 rows are **stored** in a simpler layout (the upload API and the SDKs are unchanged, so
+every app version keeps working — the server converts just before writing):
+
+- **Every scalar is text.** Numbers and booleans become strings (`"1796021642232155"`, `"14.85"`,
+  `"true"`); decimals keep 15 significant digits. `null`, records and arrays keep their shape.
+- **`event_params`, `user_properties` and `items[].item_params` are a list with one entry of fixed
+  keys**, like `items`: `event_params: [{ ga_session_id: "1762670000", DM_screen: "Home", currency: null, price: "10.5", … }]`.
+  A key the event didn't send is `null`.
+- **The fixed keys** are kept per dataset in the collection `analytics_param_keys`
+  (`_id: "analytics_<app_id>"`): first the SDK's automatic keys, then every custom key ever logged.
+  A new key is added the first time it arrives; rows written before that simply don't have it.
+  `GET /admin/analytics/<app_id>/param-keys` lists them; `GET /admin/analytics/schema/events?app_id=<app_id>`
+  is the BigQuery schema with those keys (`?layout=ga4` = the old typed schema).
+- **Existing data is converted once, on start-up**: every `events_*` table is first copied to
+  `<MONGODB_DB_NAME>_backup_v1.<table>`, then rewritten in place. It's recorded in `dm_migrations`
+  (`event_schema_v2`) so it runs once; `POST /admin/analytics/migrate-event-schema-v2` runs it again
+  (safe to repeat — converted rows are skipped). `DM_EVENT_SCHEMA_MIGRATION=0` skips the start-up run.
+- Reports (overview, Events, Installs, screens, DebugView) read both layouts, and convert text to
+  numbers for sums. In your own queries use `$toDouble` / `$toLong` (SQL: `CAST(x AS FLOAT64)`).
+- The `users_` / `pseudonymous_users_` snapshots keep the GA4 layout.
+
 **Example (MongoDB)** — the same question as the PDF's BigQuery example:
 
 ```js
 db.getCollection("analytics_dmart-ready.events_20261109").aggregate([
   { $match: { platform: "IOS" } },
   { $project: { event_date: 1, event_name: 1, user_pseudo_id: 1,
-      session_id: { $first: { $map: { input: { $filter: { input: "$event_params", cond: { $eq: ["$$this.key", "ga_session_id"] } } }, in: "$$this.value.int_value" } } },
-      screen: { $first: { $map: { input: { $filter: { input: "$event_params", cond: { $eq: ["$$this.key", "firebase_screen"] } } }, in: "$$this.value.string_value" } } },
+      session_id: { $first: "$event_params.ga_session_id" },
+      screen: { $first: "$event_params.DM_screen" },
       os: "$device.operating_system_version", version: "$app_info.version" } },
 ])
 ```
@@ -181,6 +204,7 @@ db.getCollection("analytics_dmart-ready.events_20261109").aggregate([
 | `DM_ANALYTICS_CURRENCY` | `USD` | Property currency (ISO 4217, e.g. `INR`) for `user_ltv` |
 | `DM_USD_RATES` | — | USD per unit for the `*_in_usd` columns, e.g. `INR:0.012,EUR:1.08`; unknown currencies leave them `null` |
 | `DM_TRUST_GEO_HEADERS` | `false` | `true` behind Cloudflare (or another CDN that sets `cf-ipcountry`, `cf-ipcity`, `cf-region`, `cf-ipcontinent`): fills `geo`. Without a CDN a client could forge these, so `geo` stays `null` |
+| `DM_EVENT_SCHEMA_MIGRATION` | `1` | `0` skips the one-time start-up conversion of stored events to schema v2 (back-up first; see "Event schema v2") |
 | `DM_ANALYTICS_USER_TABLES` | `true` | Write the `pseudonymous_users_YYYYMMDD` / `users_YYYYMMDD` snapshots |
 | `DM_RC_FETCHES_PER_HOUR` / `DM_RC_REALTIME_CHECKS_PER_HOUR` | `30` / `120` | Remote Config throttle per installation |
 | `DM_RC_REALTIME_HOLD_SECONDS` | `45` | Real-time Remote Config checks are held open this long waiting for a publish (long polling), so devices get changes within ~1 s. Keep below the SDK's `fetchTimeout` (60 s). `0` disables |

@@ -163,10 +163,12 @@ try:
 
     removes = {r["user_pseudo_id"]: r for c in db.list_collection_names() if c.startswith(f"analytics_{APP}.events_")
                for r in db[c].find({"event_name": "app_remove"})}
-    p = lambda row, k: next((e["value"]["string_value"] for e in row["event_params"] if e["key"] == k), None)
+    # Event schema v2 (TBL-020): params are one entry of fixed keys and every scalar is text.
+    p = lambda row, k: (row.get("event_params") or [{}])[0].get(k)
+    ts = lambda row: int(row["event_timestamp"])
     check("[MSG-020] app_remove logged for the removed iOS and Android installs only", set(removes) == {I["ios_gone"], I["and_gone"]}, sorted(removes))
     ios_rm, and_rm = removes.get(I["ios_gone"], {}), removes.get(I["and_gone"], {})
-    check("[MSG-020] iOS app_remove is dated when Apple says the token stopped working", ios_rm and abs(ios_rm["event_timestamp"] - GONE_AT_MS * 1000) < 1000, ios_rm.get("event_timestamp"))
+    check("[MSG-020] iOS app_remove is dated when Apple says the token stopped working", ios_rm and abs(ts(ios_rm) - GONE_AT_MS * 1000) < 1000, ios_rm.get("event_timestamp"))
     check("[MSG-020] app_remove is a full GA4 row (platform, app_info, detected_by, origin auto)",
           ios_rm.get("platform") == "IOS" and and_rm.get("platform") == "ANDROID" and p(ios_rm, "detected_by") == "apns" and p(and_rm, "detected_by") == "fcm"
           and p(ios_rm, "DM_event_origin") == "auto" and ios_rm["app_info"]["install_source"] == "com.apple.TestFlight" and ios_rm["device"]["operating_system"] == "iOS", (ios_rm, and_rm))
@@ -214,7 +216,7 @@ try:
     tokens["ios_again"] = register(I["ios_again"], "ios", apnsToken=same_token, apnsEnvironment="sandbox")
     rows = [r for c in db.list_collection_names() if c.startswith(f"analytics_{APP}.events_") for r in db[c].find({"event_name": "app_remove", "user_pseudo_id": I["ios_first"]})]
     check("[MSG-020] a reinstall with the same token logs app_remove for the earlier install",
-          len(rows) == 1 and p(rows[0], "detected_by") == "reinstall" and rows[0]["event_timestamp"] <= before_reinstall + 1_000_000, rows)
+          len(rows) == 1 and p(rows[0], "detected_by") == "reinstall" and ts(rows[0]) <= before_reinstall + 1_000_000, rows)
     old, new = db.devices.find_one({"_id": tokens["ios_first"]}), db.devices.find_one({"_id": tokens["ios_again"]})
     check("[MSG-020] the earlier install's device is uninstalled, the new one active", old["active"] is False and old["invalid_reason"] == "uninstalled" and new["active"] is True, (old, new))
 
@@ -228,7 +230,7 @@ try:
     time.sleep(1.5)
     rows = [r for c in db.list_collection_names() if c.startswith(f"analytics_{APP}.events_") for r in db[c].find({"event_name": "app_remove", "user_pseudo_id": I["kc_first"]})]
     check("[ANA-017] a first_open naming the previous install logs its app_remove once, even without push",
-          len(rows) == 1 and p(rows[0], "detected_by") == "reinstall" and rows[0]["event_timestamp"] == reinstalled_at - 1_000_000, rows)
+          len(rows) == 1 and p(rows[0], "detected_by") == "reinstall" and ts(rows[0]) == reinstalled_at - 1_000_000, rows)
     check("[ANA-017] an unknown previous install logs nothing", count(f"never-seen-{RUN}") == 0)
 
     # ── Android delete and reinstall: the device install key names the removed install ──
@@ -242,7 +244,7 @@ try:
     time.sleep(1.5)
     rows = [r for c in db.list_collection_names() if c.startswith(f"analytics_{APP}.events_") for r in db[c].find({"event_name": "app_remove", "user_pseudo_id": I["dk_first"]})]
     check("[ANA-017] Android: the same device key from a new install logs app_remove for the earlier one",
-          len(rows) == 1 and p(rows[0], "detected_by") == "reinstall" and rows[0]["event_timestamp"] == reinstalled_at - 1_000_000 and rows[0]["platform"] == "ANDROID", rows)
+          len(rows) == 1 and p(rows[0], "detected_by") == "reinstall" and ts(rows[0]) == reinstalled_at - 1_000_000 and rows[0]["platform"] == "ANDROID", rows)
     check("[ANA-017] the key now belongs to the new install", db.dm_device_install_keys.find_one({"_id": f"{APP}:{key}"})["installation_id"] == I["dk_again"])
 
     # ── Installs vs uninstalls report ────────────────────────────────────────

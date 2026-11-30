@@ -24,6 +24,7 @@ use serde_json::{json, Value as Json};
 
 use super::admin::{db_error, error, ok};
 use super::admin_analytics::param;
+use super::analytics::v2;
 use super::analytics::tables::{self, Kind};
 use super::AppState;
 
@@ -181,8 +182,8 @@ fn engaged_flag() -> Bson {
     Bson::Document(doc! { "$cond": [
         { "$or": [
             { "$in": ["$event_name", ["first_open", "first_visit"]] },
-            { "$gt": [{ "$ifNull": [param("engagement_time_msec"), 0] }, 0] },
-            { "$in": [param("session_engaged"), [1, "1", true]] },
+            { "$gt": [{ "$ifNull": [v2::num(param("engagement_time_msec")), 0] }, 0] },
+            { "$in": [param("session_engaged"), [1, "1", true, "true"]] },
         ]},
         1, 0,
     ]})
@@ -192,10 +193,10 @@ fn engaged_flag() -> Bson {
 fn revenue_usd() -> Bson {
     Bson::Document(doc! { "$subtract": [
         { "$add": [
-            { "$ifNull": ["$ecommerce.purchase_revenue_in_usd", 0] },
-            { "$ifNull": ["$publisher.ad_revenue_in_usd", 0] },
+            { "$ifNull": [v2::num("$ecommerce.purchase_revenue_in_usd"), 0] },
+            { "$ifNull": [v2::num("$publisher.ad_revenue_in_usd"), 0] },
         ]},
-        { "$ifNull": ["$ecommerce.refund_value_in_usd", 0] },
+        { "$ifNull": [v2::num("$ecommerce.refund_value_in_usd"), 0] },
     ]})
 }
 
@@ -218,7 +219,7 @@ pub async fn events_report(State(state): State<AppState>, Path(app_id): Path<Str
     let from_us = midnight_micros(plan.start, plan.tz);
     let to_us = midnight_micros(plan.end + Duration::days(1), plan.tz);
     let names = tables_for(&app_id, &plan);
-    let mut first = doc! { "event_timestamp": { "$gte": from_us, "$lt": to_us } };
+    let mut first = v2::timestamp_range(from_us, Some(to_us));
     if let Some(platform) = &plan.platform {
         first.insert("platform", platform);
     }
@@ -250,7 +251,7 @@ pub async fn events_report(State(state): State<AppState>, Path(app_id): Path<Str
     ];
     // 2. Over time: per bucket and event name (small: buckets × names). Runs alongside query 1.
     let tz_name = plan.tz.name();
-    let date = doc! { "$toDate": { "$toLong": { "$divide": ["$event_timestamp", 1000] } } };
+    let date = doc! { "$toDate": { "$toLong": { "$divide": [v2::long("$event_timestamp"), 1000] } } };
     let mut trunc = doc! { "date": date, "unit": plan.granularity.unit(), "timezone": tz_name };
     if plan.granularity == Granularity::Week {
         trunc.insert("startOfWeek", "sunday");
@@ -413,12 +414,13 @@ pub async fn installs_report(State(state): State<AppState>, Path(app_id): Path<S
     let from_us = midnight_micros(plan.start, plan.tz);
     let to_us = midnight_micros(plan.end + Duration::days(1), plan.tz);
     let names = tables_for(&app_id, &plan);
-    let mut first = doc! { "event_timestamp": { "$gte": from_us, "$lt": to_us }, "event_name": { "$in": ["first_open", "app_remove"] } };
+    let mut first = v2::timestamp_range(from_us, Some(to_us));
+    first.insert("event_name", doc! { "$in": ["first_open", "app_remove"] });
     if let Some(platform) = &plan.platform {
         first.insert("platform", platform);
     }
     let tz_name = plan.tz.name();
-    let date = doc! { "$toDate": { "$toLong": { "$divide": ["$event_timestamp", 1000] } } };
+    let date = doc! { "$toDate": { "$toLong": { "$divide": [v2::long("$event_timestamp"), 1000] } } };
     let mut trunc = doc! { "date": date, "unit": plan.granularity.unit(), "timezone": tz_name };
     if plan.granularity == Granularity::Week {
         trunc.insert("startOfWeek", "sunday");
@@ -430,8 +432,8 @@ pub async fn installs_report(State(state): State<AppState>, Path(app_id): Path<S
         }}],
         "platforms": [{ "$group": { "_id": { "p": "$platform", "e": "$event_name" }, "c": { "$sum": 1 } } }],
         "sources": [{ "$group": { "_id": { "s": { "$ifNull": ["$app_info.install_source", ""] }, "p": "$platform", "e": "$event_name" }, "c": { "$sum": 1 } } }],
-        "detected": [{ "$match": { "event_name": "app_remove" } }, { "$unwind": "$event_params" }, { "$match": { "event_params.key": "detected_by" } },
-                     { "$group": { "_id": "$event_params.value.string_value", "c": { "$sum": 1 } } }],
+        "detected": [{ "$match": { "event_name": "app_remove" } }, { "$project": { "d": param("detected_by") } }, { "$match": { "d": { "$ne": null } } },
+                     { "$group": { "_id": "$d", "c": { "$sum": 1 } } }],
     }}];
     let facet = tables::aggregate_union(&state.db, &names, first, pipeline).await.map_err(db_error)?.pop().unwrap_or_default();
     let groups = |key: &str| -> Vec<Document> { facet.get_array(key).map(|a| a.iter().filter_map(|b| b.as_document().cloned()).collect()).unwrap_or_default() };

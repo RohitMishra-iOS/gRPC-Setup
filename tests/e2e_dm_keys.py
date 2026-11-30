@@ -30,7 +30,12 @@ def p(key, **value):
 
 
 def keys(row):
-    return [e["key"] for e in row["event_params"]]
+    # Event schema v2 (TBL-020): one entry of fixed keys, so the row's keys are the ones with a value.
+    # Rows written straight to the table in the old layout keep {key, value} entries until converted.
+    entries = row["event_params"]
+    if entries and "key" in entries[0]:
+        return [e["key"] for e in entries]
+    return [k for k, v in (entries[0] if entries else {}).items() if v is not None]
 
 
 t0 = int(time.time() * 1_000_000)
@@ -82,6 +87,15 @@ check("[ANA-015] no firebase_ keys left in the events tables", sum(
     DB[c].count_documents({"$or": [{"event_params.key": {"$regex": "^firebase_"}}, {"app_info.firebase_app_id": {"$exists": True}}]})
     for c in DB.list_collection_names() if c.startswith(f"analytics_{APP}.events_")) == 0)
 check("[ANA-015] start-up migration recorded once", DB["dm_migrations"].find_one({"_id": "rename_firebase_keys_v1"}) is not None)
+# 4. Event schema v2 (TBL-020): the old-layout row above is converted by the v2 migration.
+v2 = requests.post(f"{B}/admin/analytics/migrate-event-schema-v2", headers=ADMIN, timeout=300)
+conv = DB[table].find_one({"user_pseudo_id": legacy_id})
+check("[TBL-020] v2 migration converts an old-layout row: fixed keys, text values",
+      v2.ok and conv and len(conv["event_params"]) == 1 and conv["event_params"][0].get("DM_screen") == "Old" and conv["event_params"][0].get("qty") == "1"
+      and conv["event_timestamp"] == str(t0 + 5), (v2.text, conv and conv.get("event_params")))
+check("[TBL-020] v2 migration backed the table up first", DB.client[f"{DB.name}_backup_v1"][table].count_documents({}) >= 1)
+again = requests.post(f"{B}/admin/analytics/migrate-event-schema-v2", headers=ADMIN, timeout=300).json()
+check("[TBL-020] running the v2 migration again changes nothing", again.get("rows") == 0, again)
 DB[table].delete_one({"user_pseudo_id": legacy_id})  # a partial row; other suites export every column
 check("[ANA-015] admin key required", requests.post(f"{B}/admin/analytics/migrate-dm-keys", timeout=30).status_code == 401)
 

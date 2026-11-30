@@ -13,6 +13,7 @@ pub mod reference;
 pub mod rename;
 pub mod row;
 pub mod tables;
+pub mod v2;
 
 use std::collections::{BTreeMap, HashSet};
 
@@ -392,6 +393,8 @@ async fn store(state: &AppState, meta: &RequestMeta, context: &ClientContext, re
     let mut stored = 0;
     for (name, documents) in by_table {
         tables::ensure(db, &name).await?;
+        // Stored as event schema v2: fixed-key params, every value as text (TBL-020).
+        let documents = v2::convert_for_insert(db, &name, documents).await?;
         let count = documents.len();
         match db.coll(&name).insert_many(documents).ordered(false).await {
             Ok(_) => stored += count,
