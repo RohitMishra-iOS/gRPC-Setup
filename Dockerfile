@@ -1,10 +1,9 @@
 # ── Stage 1: build ────────────────────────────────────────────────────────────
 FROM rust:1-slim-bookworm AS build
 
-# protoc + google/protobuf/*.proto includes, needed by build.rs (tonic-build).
-# g++: symbolic-demangle (swift/cpp features) compiles bundled C++ demanglers.
+# protoc + google/protobuf/*.proto includes, needed by build.rs (tonic-build)
 RUN apt-get update \
- && apt-get install -y --no-install-recommends protobuf-compiler libprotobuf-dev g++ \
+ && apt-get install -y --no-install-recommends protobuf-compiler libprotobuf-dev \
  && rm -rf /var/lib/apt/lists/*
 
 WORKDIR /app
@@ -25,7 +24,7 @@ RUN touch src/main.rs build.rs && cargo build --release
 FROM debian:bookworm-slim AS runner
 
 RUN apt-get update \
- && apt-get install -y --no-install-recommends ca-certificates libstdc++6 \
+ && apt-get install -y --no-install-recommends ca-certificates \
  && rm -rf /var/lib/apt/lists/*
 
 WORKDIR /app

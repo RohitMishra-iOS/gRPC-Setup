@@ -167,6 +167,16 @@ every app version keeps working — the server converts just before writing):
   `<MONGODB_DB_NAME>_backup_v1.<table>`, then rewritten in place. It's recorded in `dm_migrations`
   (`event_schema_v2`) so it runs once; `POST /admin/analytics/migrate-event-schema-v2` runs it again
   (safe to repeat — converted rows are skipped). `DM_EVENT_SCHEMA_MIGRATION=0` skips the start-up run.
+  Progress and errors: the server log (`[Analytics] event schema v2: …`) and
+  `GET /admin/analytics/event-schema-v2/status` (rows still in the old layout per table, last run,
+  error) — shown on the console's Tables page. If the backup can't be written (database user without
+  rights on `<db>_backup_v1`, or the storage quota is full) nothing is converted and the error says so;
+  set `DM_EVENT_SCHEMA_BACKUP=0` (or `POST …/migrate-event-schema-v2?backup=false`) to convert without it.
+- **The upload is text too (WIRE-002)**: iOS SDK 2.2 / Android SDK 1.3 send every parameter, item
+  field and user property as `stringValue` (`"649"`, `"14.85"`, `"1"`). The server parses the text
+  wherever it calculates (revenue, USD, item revenue, quantity, sessions, engagement), so a text upload
+  stores exactly the row a typed upload does (`tests/e2e_text_wire.py`). Older apps that still send
+  `intValue` / `doubleValue` keep working.
 - Reports (overview, Events, Installs, screens, DebugView) read both layouts, and convert text to
   numbers for sums. In your own queries use `$toDouble` / `$toLong` (SQL: `CAST(x AS FLOAT64)`).
 - The `users_` / `pseudonymous_users_` snapshots keep the GA4 layout.
@@ -204,6 +214,7 @@ db.getCollection("analytics_dmart-ready.events_20261109").aggregate([
 | `DM_ANALYTICS_CURRENCY` | `USD` | Property currency (ISO 4217, e.g. `INR`) for `user_ltv` |
 | `DM_USD_RATES` | — | USD per unit for the `*_in_usd` columns, e.g. `INR:0.012,EUR:1.08`; unknown currencies leave them `null` |
 | `DM_TRUST_GEO_HEADERS` | `false` | `true` behind Cloudflare (or another CDN that sets `cf-ipcountry`, `cf-ipcity`, `cf-region`, `cf-ipcontinent`): fills `geo`. Without a CDN a client could forge these, so `geo` stays `null` |
+| `DM_EVENT_SCHEMA_BACKUP` | `1` | `0` converts to schema v2 without first copying each table to `<db>_backup_v1` |
 | `DM_EVENT_SCHEMA_MIGRATION` | `1` | `0` skips the one-time start-up conversion of stored events to schema v2 (back-up first; see "Event schema v2") |
 | `DM_ANALYTICS_USER_TABLES` | `true` | Write the `pseudonymous_users_YYYYMMDD` / `users_YYYYMMDD` snapshots |
 | `DM_RC_FETCHES_PER_HOUR` / `DM_RC_REALTIME_CHECKS_PER_HOUR` | `30` / `120` | Remote Config throttle per installation |

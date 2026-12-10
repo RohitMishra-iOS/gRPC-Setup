@@ -287,7 +287,10 @@ service AnalyticsService {
   rpc UploadEvents(UploadEventsRequest) returns (UploadEventsResponse);
 }
 
-// A typed value: exactly one field is set, like BigQuery's event_params.value record.
+// A value: exactly one field is set. Since iOS SDK 2.2 / Android SDK 1.3 every value is sent as
+// string_value, in the text form the server stores (event schema v2: "249", "14.85", "1"); the
+// server parses that text where it needs a number (revenue, quantity, engagement). The numeric
+// fields stay for older app versions, which keep working unchanged (WIRE-002).
 message AnalyticsValue {
   oneof value {
     string string_value = 1;

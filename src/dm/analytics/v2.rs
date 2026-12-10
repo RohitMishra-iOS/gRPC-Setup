@@ -357,8 +357,30 @@ async fn discover(db: &Db, tables: &[String]) -> Result<Keys, BoxError> {
     })
 }
 
-/// Converts every stored events table (all apps) to v2. Backs each table up first, once.
+/// Progress of the conversion, kept in dm_migrations so the console (and you) can see it:
+/// GET /admin/analytics/event-schema-v2/status.
+const STATUS: &str = "event_schema_v2_status";
+
+async fn progress(db: &Db, set: Document) {
+    let mut set = set;
+    set.insert("updatedAt", DateTime::now());
+    let _ = db.coll(MIGRATIONS).update_one(doc! { "_id": STATUS }, doc! { "$set": set }).upsert(true).await;
+}
+
+/// Whether to copy each table to <db>_backup_v1 first. DM_EVENT_SCHEMA_BACKUP=0 turns it off
+/// (e.g. when the database user can't write another database, or the storage quota is too small).
+pub fn backup_enabled() -> bool {
+    !std::env::var("DM_EVENT_SCHEMA_BACKUP").is_ok_and(|v| v == "0" || v.eq_ignore_ascii_case("false"))
+}
+
+/// Converts every stored events table (all apps) to v2. Backs each table up first, once (unless
+/// `backup` is false). Rows are streamed in pages, so memory stays small on any table size; a table
+/// that fails is recorded and the others still convert. Safe to repeat: converted rows are skipped.
 pub async fn run(db: &Db) -> Result<Summary, BoxError> {
+    run_with(db, backup_enabled()).await
+}
+
+pub async fn run_with(db: &Db, backup: bool) -> Result<Summary, BoxError> {
     let names = db.database.list_collection_names().filter(doc! { "name": { "$regex": "^analytics_" } }).await?;
     let mut by_dataset: HashMap<String, Vec<String>> = HashMap::new();
     for name in names {
@@ -369,6 +391,9 @@ pub async fn run(db: &Db) -> Result<Summary, BoxError> {
     }
     let backup_db = format!("{}_backup_v1", db.database.name());
     let mut summary = Summary::default();
+    let mut failures: Vec<String> = Vec::new();
+    progress(db, doc! { "state": "running", "startedAt": DateTime::now(), "backup": backup, "error": Bson::Null, "failures": [] }).await;
+    println!("[Analytics] event schema v2: checking {} datasets (backup {})", by_dataset.len(), if backup { "on" } else { "off" });
     for (dataset, mut tables) in by_dataset {
         tables.sort();
         let found = discover(db, &tables).await?;
@@ -398,35 +423,120 @@ pub async fn run(db: &Db) -> Result<Summary, BoxError> {
         cache().lock().expect("keys cache").insert(dataset.clone(), keys.clone());
 
         for t in tables {
-            let coll = db.coll(&t);
-            let pending: Vec<Document> = coll.find(doc! {}).await?.try_collect().await?;
-            let todo: Vec<Document> = pending.into_iter().filter(|r| !is_current(r, &keys)).collect();
-            if todo.is_empty() {
-                continue;
+            match convert_table(db, &t, &keys, backup.then_some(backup_db.as_str())).await {
+                Ok(0) => {}
+                Ok(n) => {
+                    println!("[Analytics] event schema v2: {t}: {n} rows converted");
+                    summary.tables += 1;
+                    summary.rows += n;
+                    progress(db, doc! { "table": &t, "rows": summary.rows as i64, "tables": summary.tables as i64 }).await;
+                }
+                Err(err) => {
+                    eprintln!("[Analytics] event schema v2: {t} not converted: {err}");
+                    failures.push(format!("{t}: {err}"));
+                    progress(db, doc! { "failures": &failures }).await;
+                }
             }
-            // backup once: <db>_backup_v1.<table>
-            let backed_up = db.database.client().database(&backup_db).list_collection_names().filter(doc! { "name": &t }).await?.len() > 0;
+        }
+    }
+    if failures.is_empty() {
+        progress(db, doc! { "state": "done", "finishedAt": DateTime::now(), "rows": summary.rows as i64, "tables": summary.tables as i64 }).await;
+        Ok(summary)
+    } else {
+        let error = format!("{} table(s) not converted — {}", failures.len(), failures.join("; "));
+        progress(db, doc! { "state": "failed", "finishedAt": DateTime::now(), "error": &error, "rows": summary.rows as i64, "tables": summary.tables as i64 }).await;
+        Err(error.into())
+    }
+}
+
+/// One table: backup (once), then stream the rows and replace those not yet in v2, 500 at a time.
+async fn convert_table(db: &Db, table: &str, keys: &Keys, backup_db: Option<&str>) -> Result<u64, BoxError> {
+    let coll = db.coll(table);
+    let mut backed_up = backup_db.is_none();
+    let mut converted = 0u64;
+    let mut cursor = coll.find(doc! {}).batch_size(500).await?;
+    let mut page: Vec<Document> = Vec::with_capacity(500);
+    loop {
+        let next = cursor.try_next().await?;
+        let done = next.is_none();
+        if let Some(row) = next {
+            if !is_current(&row, keys) {
+                page.push(row);
+            }
+        }
+        if page.len() >= 500 || (done && !page.is_empty()) {
             if !backed_up {
-                let _: Vec<Document> = coll.aggregate(vec![doc! { "$match": {} }, doc! { "$out": { "db": &backup_db, "coll": &t } }]).await?.try_collect().await?;
+                let target = backup_db.expect("backup db");
+                let exists = db.database.client().database(target).list_collection_names().filter(doc! { "name": table }).await?.len() > 0;
+                if !exists {
+                    let copy: Result<Vec<Document>, _> =
+                        coll.aggregate(vec![doc! { "$match": {} }, doc! { "$out": { "db": target, "coll": table } }]).await?.try_collect().await;
+                    copy.map_err(|e| format!("backup to {target}.{table} failed ({e}) — set DM_EVENT_SCHEMA_BACKUP=0 to convert without a backup"))?;
+                }
+                backed_up = true;
             }
-            let count = todo.len() as u64;
-            let results: Vec<Result<(), mongodb::error::Error>> = futures_util::stream::iter(todo.into_iter().map(|row| {
+            let batch = std::mem::take(&mut page);
+            let n = batch.len() as u64;
+            let results: Vec<Result<(), mongodb::error::Error>> = futures_util::stream::iter(batch.into_iter().map(|row| {
                 let coll = coll.clone();
                 let id = row.get("_id").cloned().unwrap_or(Bson::Null);
-                let next = to_v2(row, &keys);
+                let next = to_v2(row, keys);
                 async move { coll.replace_one(doc! { "_id": id }, next).await.map(|_| ()) }
             }))
-            .buffer_unordered(16)
+            .buffer_unordered(64)
             .collect()
             .await;
             for r in results {
                 r?;
             }
-            summary.tables += 1;
-            summary.rows += count;
+            converted += n;
+        }
+        if done {
+            return Ok(converted);
         }
     }
-    Ok(summary)
+}
+
+/// GET /admin/analytics/event-schema-v2/status — per events table: rows still in the old layout,
+/// plus the last conversion run (state, failures, error).
+pub async fn status(State(state): State<AppState>) -> Result<Response, Response> {
+    let db = &state.db;
+    let names = db.database.list_collection_names().filter(doc! { "name": { "$regex": "^analytics_" } }).await.map_err(db_error)?;
+    let mut tables = Vec::new();
+    let mut old_total = 0u64;
+    for name in names {
+        let Some((_, short)) = name.split_once('.') else { continue };
+        if !matches!(parse_table(short), Some((Kind::Events, _))) {
+            continue;
+        }
+        let coll = db.coll(&name);
+        let rows = coll.estimated_document_count().await.map_err(db_error)?;
+        // old rows: numeric event_timestamp or GA4 {key, value} params
+        let old = coll
+            .count_documents(doc! { "$or": [ { "event_timestamp": { "$type": "number" } }, { "event_params.key": { "$exists": true } }, { "user_properties.key": { "$exists": true } } ] })
+            .await
+            .map_err(db_error)?;
+        old_total += old;
+        tables.push(json!({ "table": name, "rows": rows, "old_layout_rows": old }));
+    }
+    tables.sort_by(|a, b| b["table"].as_str().cmp(&a["table"].as_str()));
+    let run = db.coll(MIGRATIONS).find_one(doc! { "_id": STATUS }).await.map_err(db_error)?;
+    let marker = db.coll(MIGRATIONS).find_one(doc! { "_id": MARKER }).await.map_err(db_error)?;
+    let to_json = |d: Option<Document>| d.map(crate::dm::admin::to_json);
+    ok(json!({
+        "server_version": env!("CARGO_PKG_VERSION"),
+        "converted": old_total == 0,
+        "old_layout_rows": old_total,
+        "backup": backup_enabled(),
+        "last_run": to_json(run),
+        "startup_marker": to_json(marker),
+        "tables": tables,
+    }))
+}
+
+#[derive(serde::Deserialize, Default)]
+pub struct MigrateQuery {
+    backup: Option<bool>,
 }
 
 /// Start-up: converts stored rows once (marker in dm_migrations). DM_EVENT_SCHEMA_MIGRATION=0 skips it.
@@ -458,9 +568,12 @@ pub fn spawn_once(db: Db) {
 }
 
 /// POST /admin/analytics/migrate-event-schema-v2 — converts now (idempotent).
-pub async fn migrate_now(State(state): State<AppState>) -> Result<Response, Response> {
-    let s = run(&state.db).await.map_err(db_error)?;
-    ok(json!({ "tables": s.tables, "rows": s.rows }))
+/// `?backup=false` converts without copying the tables first.
+pub async fn migrate_now(State(state): State<AppState>, axum::extract::Query(q): axum::extract::Query<MigrateQuery>) -> Result<Response, Response> {
+    match run_with(&state.db, q.backup.unwrap_or_else(backup_enabled)).await {
+        Ok(s) => ok(json!({ "tables": s.tables, "rows": s.rows })),
+        Err(err) => Err(crate::dm::admin::error(axum::http::StatusCode::INTERNAL_SERVER_ERROR, &err.to_string())),
+    }
 }
 
 /// GET /admin/analytics/:app_id/param-keys — the app's fixed keys.
