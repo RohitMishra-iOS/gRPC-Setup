@@ -37,6 +37,9 @@ pub const PERF_RECORDS: &str = "perf_records";
 pub const DEVICES: &str = "devices";
 pub const RC_TEMPLATES: &str = "rc_templates";
 pub const RC_FETCHES: &str = "rc_fetches";
+/// One row per installation: the targeting context of its latest Remote Config fetch (30-day TTL).
+/// Feeds the console's condition builder (apps, languages, countries + counts, estimates).
+pub const RC_DEVICES: &str = "rc_devices";
 pub const ANALYTICS_BATCHES: &str = "analytics_batches";
 pub const ANALYTICS_USERS: &str = "analytics_users";
 pub const SYMBOL_FILES: &str = "symbol_files";
@@ -53,6 +56,7 @@ pub struct Db {
     pub rc_templates: Collection<Document>,
     /// One document per Remote Config fetch (console statistics), expires after 7 days.
     pub rc_fetches: Collection<Document>,
+    pub rc_devices: Collection<Document>,
     /// batch_id → received_at; the idempotency ledger for analytics batches (30-day TTL).
     pub analytics_batches: Collection<Document>,
     /// One document per (app_id, installation_id): first/last seen, user id, properties, session.
@@ -86,6 +90,7 @@ impl Db {
             devices: database.collection(DEVICES),
             rc_templates: database.collection(RC_TEMPLATES),
             rc_fetches: database.collection(RC_FETCHES),
+            rc_devices: database.collection(RC_DEVICES),
             analytics_batches: database.collection(ANALYTICS_BATCHES),
             analytics_users: database.collection(ANALYTICS_USERS),
             symbol_files: database.collection(SYMBOL_FILES),
@@ -149,6 +154,9 @@ impl Db {
         index(&self.rc_templates, doc! { "app_id": 1, "version": -1 }, "app_version_unique", true).await?;
         index(&self.rc_fetches, doc! { "app_id": 1, "received_at": -1 }, "app_received", false).await?;
         ttl(&self.database, &self.rc_fetches, 7).await;
+        index(&self.rc_devices, doc! { "app_id": 1, "installation_id": 1 }, "app_installation", true).await?;
+        index(&self.rc_devices, doc! { "app_id": 1, "received_at": -1 }, "app_received", false).await?;
+        ttl(&self.database, &self.rc_devices, 30).await;
         ttl(&self.database, &self.analytics_batches, 30).await;
         index(&self.analytics_users, doc! { "app_id": 1, "installation_id": 1 }, "app_installation_unique", true).await?;
         index(&self.analytics_users, doc! { "app_id": 1, "last_seen": -1 }, "app_last_seen", false).await?;

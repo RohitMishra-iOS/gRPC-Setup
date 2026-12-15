@@ -12,6 +12,9 @@
 //!   {"custom_signal": {"name": "city", <ops>}}
 //!   {"percent": {"seed": "beta", "lt": 10}}        stable 0–100 bucket per installation + seed
 //!   {"time": {"after": "2026-11-01T00:00:00+05:30", "before": "…"}}
+//!   {"first_open": {"after": "…", "before": "…"}} or {"first_open": {"within_days": 7}}
+//!                                        when this install first opened the app (the SDKs send
+//!                                        it as the user property first_open_time, in ms)
 //!
 //! <ops> (all must hold): eq, ne, in, not_in, gt, gte, lt, lte, contains, prefix, exists.
 //! Comparisons are version-aware ("2.10.0" > "2.9.1"), numeric when the operand is a number, and
@@ -92,23 +95,32 @@ pub fn evaluate(node: &Json, ctx: &EvalContext) -> Result<bool, String> {
         "time" => {
             let ops = value.as_object().ok_or("\"time\" takes an object")?;
             let now = ctx.now_ms.unwrap_or_else(|| chrono::Utc::now().timestamp_millis());
-            let parse = |k: &str| -> Result<Option<i64>, String> {
-                match ops.get(k) {
-                    None => Ok(None),
-                    Some(v) => {
-                        let text = v.as_str().ok_or(format!("time.{k} must be an RFC 3339 string"))?;
-                        chrono::DateTime::parse_from_rfc3339(text)
-                            .map(|t| Some(t.timestamp_millis()))
-                            .map_err(|e| format!("time.{k}: {e}"))
-                    }
-                }
-            };
-            let after = parse("after")?;
-            let before = parse("before")?;
+            let after = rfc3339(ops, "time", "after")?;
+            let before = rfc3339(ops, "time", "before")?;
             if after.is_none() && before.is_none() {
                 return Err("\"time\" needs \"after\" and/or \"before\"".into());
             }
             Ok(after.map_or(true, |a| now >= a) && before.map_or(true, |b| now < b))
+        }
+        "first_open" => {
+            let ops = value.as_object().ok_or("\"first_open\" takes an object")?;
+            let now = ctx.now_ms.unwrap_or_else(|| chrono::Utc::now().timestamp_millis());
+            let after = rfc3339(ops, "first_open", "after")?;
+            let before = rfc3339(ops, "first_open", "before")?;
+            let within = match ops.get("within_days") {
+                None => None,
+                Some(v) => Some(v.as_f64().filter(|d| *d > 0.0).ok_or("first_open.within_days must be a positive number")?),
+            };
+            if after.is_none() && before.is_none() && within.is_none() {
+                return Err("\"first_open\" needs \"after\", \"before\" and/or \"within_days\"".into());
+            }
+            // Installs whose first open isn't known (first_open_time not sent) never match.
+            let Some(first) = ctx.user_properties.get("first_open_time").and_then(|v| v.trim().parse::<f64>().ok()).map(|v| v as i64) else {
+                return Ok(false);
+            };
+            Ok(after.map_or(true, |a| first >= a)
+                && before.map_or(true, |b| first < b)
+                && within.map_or(true, |d| first >= now - (d * 86_400_000.0) as i64))
         }
         field => {
             let actual = match field {
@@ -134,6 +146,17 @@ pub fn evaluate(node: &Json, ctx: &EvalContext) -> Result<bool, String> {
 }
 
 /// Validates an expression (syntax, keys, operand types) without a real device.
+/// An RFC 3339 time option (`after` / `before`) of `node`, in ms.
+fn rfc3339(ops: &serde_json::Map<String, Json>, node: &str, key: &str) -> Result<Option<i64>, String> {
+    match ops.get(key) {
+        None => Ok(None),
+        Some(v) => {
+            let text = v.as_str().ok_or(format!("{node}.{key} must be an RFC 3339 string"))?;
+            chrono::DateTime::parse_from_rfc3339(text).map(|t| Some(t.timestamp_millis())).map_err(|e| format!("{node}.{key}: {e}"))
+        }
+    }
+}
+
 pub fn validate(node: &Json) -> Result<(), String> {
     evaluate(node, &EvalContext::default()).map(|_| ())
 }
@@ -332,6 +355,22 @@ mod tests {
     }
 
     // spec: RC-005
+    #[test]
+    fn first_open_rules() {
+        let mut c = ctx();
+        c.now_ms = Some(chrono::DateTime::parse_from_rfc3339("2026-12-15T00:00:00Z").unwrap().timestamp_millis());
+        let t = |s: &str| chrono::DateTime::parse_from_rfc3339(s).unwrap().timestamp_millis().to_string();
+        c.user_properties.insert("first_open_time".into(), t("2026-12-10T00:00:00Z"));
+        assert!(evaluate(&json!({"first_open": {"within_days": 7}}), &c).unwrap());
+        assert!(!evaluate(&json!({"first_open": {"within_days": 3}}), &c).unwrap());
+        assert!(evaluate(&json!({"first_open": {"after": "2026-12-01T00:00:00Z", "before": "2026-12-11T00:00:00Z"}}), &c).unwrap());
+        assert!(!evaluate(&json!({"first_open": {"before": "2026-12-01T00:00:00Z"}}), &c).unwrap());
+        c.user_properties.remove("first_open_time");
+        assert!(!evaluate(&json!({"first_open": {"within_days": 7}}), &c).unwrap());
+        assert!(validate(&json!({"first_open": {}})).is_err());
+        assert!(validate(&json!({"first_open": {"within_days": -1}})).is_err());
+    }
+
     #[test]
     fn validation_rejects_bad_expressions() {
         assert!(validate(&json!({"app_versio": {"eq": "1"}})).is_err());

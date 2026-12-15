@@ -11,6 +11,11 @@
 //!     GET   /admin/remote-config/:app_id/fetch-stats?hours=24 fetch counts, users, time series
 //!     POST  /admin/remote-config/:app_id/rollback/:version   republish an old version as the newest
 //!     POST  /admin/remote-config/:app_id/preview             body {"context": {...}} → what that device gets
+//!     GET   /admin/remote-config/:app_id/targets?days=30     condition-builder options: apps (bundle id +
+//!                                                            platform), languages / countries with
+//!                                                            install counts, versions, property names
+//!     POST  /admin/remote-config/:app_id/estimate            body {"expression": {...}} → share of recent
+//!                                                            installs the condition matches
 //!   Messaging
 //!     POST  /admin/messaging/send                            send a push (see SendRequest)
 //!     GET   /admin/messaging/:app_id/devices                 registration counts
@@ -50,6 +55,8 @@ pub fn router(state: AppState) -> Router<AppState> {
         .route("/remote-config/:app_id/fetch-stats", get(fetch_stats))
         .route("/remote-config/:app_id/rollback/:version", post(rollback))
         .route("/remote-config/:app_id/preview", post(preview))
+        .route("/remote-config/:app_id/targets", get(rc_targets))
+        .route("/remote-config/:app_id/estimate", post(rc_estimate))
         .route("/messaging/send", post(send))
         .route("/messaging/:app_id/devices", get(device_stats))
         .route("/messaging/webpush/keys", post(webpush_keys))
@@ -201,6 +208,113 @@ async fn fetch_stats(State(state): State<AppState>, Path(app_id): Path<String>, 
     let facet = cursor.try_next().await.map_err(db_error)?.map(to_json).unwrap_or(Json::Null);
     let totals = facet["totals"].get(0).cloned().unwrap_or(json!({ "fetches": 0, "users": 0 }));
     ok(json!({ "app_id": app_id, "hours": hours, "bucket_minutes": 10, "totals": totals, "series": facet["series"] }))
+}
+
+#[derive(Deserialize)]
+struct TargetsQuery {
+    #[serde(default = "default_target_days")]
+    days: i64,
+}
+
+fn default_target_days() -> i64 {
+    30
+}
+
+/// What the "Define a new condition" dialog offers, from the installs that fetched Remote Config
+/// in the last `days` (one rc_devices row per install): apps, languages and countries with install
+/// counts, versions / builds per app, and the user-property / custom-signal names seen.
+async fn rc_targets(State(state): State<AppState>, Path(app_id): Path<String>, Query(query): Query<TargetsQuery>) -> ApiResult {
+    let days = query.days.clamp(1, 30);
+    let since = DateTime::from_millis(DateTime::now().timestamp_millis() - days * 86_400_000);
+    let count_by = |field: &str| -> Vec<Document> {
+        vec![
+            doc! { "$group": { "_id": format!("${field}"), "count": { "$sum": 1 } } },
+            doc! { "$match": { "_id": { "$nin": [Bson::Null, ""] } } },
+            doc! { "$sort": { "count": -1, "_id": 1 } },
+            doc! { "$limit": 500 },
+            doc! { "$project": { "_id": 0, "value": "$_id", "count": 1 } },
+        ]
+    };
+    let keys_of = |field: &str| -> Vec<Document> {
+        vec![
+            doc! { "$project": { "k": { "$objectToArray": { "$ifNull": [format!("${field}"), {}] } } } },
+            doc! { "$unwind": "$k" },
+            doc! { "$group": { "_id": "$k.k", "count": { "$sum": 1 } } },
+            doc! { "$sort": { "count": -1, "_id": 1 } },
+            doc! { "$limit": 200 },
+            doc! { "$project": { "_id": 0, "value": "$_id", "count": 1 } },
+        ]
+    };
+    let pipeline = vec![
+        doc! { "$match": { "app_id": &app_id, "received_at": { "$gte": since } } },
+        doc! { "$facet": {
+            "total": [{ "$count": "n" }],
+            "apps": [
+                { "$group": {
+                    "_id": { "bundle_id": "$bundle_id", "platform": "$platform" },
+                    "count": { "$sum": 1 },
+                    "versions": { "$addToSet": "$app_version" },
+                    "builds": { "$addToSet": "$app_build" },
+                } },
+                { "$sort": { "count": -1 } },
+                { "$project": { "_id": 0, "bundle_id": "$_id.bundle_id", "platform": "$_id.platform", "count": 1, "versions": 1, "builds": 1 } },
+            ],
+            "platforms": count_by("platform"),
+            "languages": count_by("language"),
+            "countries": count_by("country"),
+            "user_properties": keys_of("user_properties"),
+            "custom_signals": keys_of("custom_signals"),
+        } },
+    ];
+    let mut cursor = state.db.rc_devices.aggregate(pipeline).await.map_err(db_error)?;
+    let mut facet = cursor.try_next().await.map_err(db_error)?.map(to_json).unwrap_or(json!({}));
+    let total = facet["total"].get(0).and_then(|t| t["n"].as_i64()).unwrap_or(0);
+    // Versions newest first, empty values dropped.
+    if let Some(apps) = facet["apps"].as_array_mut() {
+        for app in apps {
+            for key in ["versions", "builds"] {
+                let mut list: Vec<String> = app[key].as_array().map(|a| a.iter().filter_map(|v| v.as_str()).filter(|v| !v.is_empty()).map(str::to_string).collect()).unwrap_or_default();
+                list.sort_by(|a, b| super::conditions::compare(b, &json!(a)).unwrap_or(std::cmp::Ordering::Equal));
+                app[key] = json!(list);
+            }
+        }
+    }
+    ok(json!({
+        "app_id": app_id, "days": days, "installations": total,
+        "apps": facet["apps"], "platforms": facet["platforms"], "languages": facet["languages"],
+        "countries": facet["countries"], "user_properties": facet["user_properties"], "custom_signals": facet["custom_signals"],
+    }))
+}
+
+#[derive(Deserialize)]
+struct EstimateRequest {
+    expression: Json,
+    #[serde(default = "default_target_days")]
+    days: i64,
+}
+
+/// Evaluates a condition expression against every install that fetched in the last `days`.
+async fn rc_estimate(State(state): State<AppState>, Path(app_id): Path<String>, AxumJson(request): AxumJson<EstimateRequest>) -> ApiResult {
+    super::conditions::validate(&request.expression).map_err(|e| error(StatusCode::BAD_REQUEST, &e))?;
+    let days = request.days.clamp(1, 30);
+    let since = DateTime::from_millis(DateTime::now().timestamp_millis() - days * 86_400_000);
+    const LIMIT: usize = 200_000;
+    let mut cursor = state
+        .db
+        .rc_devices
+        .find(doc! { "app_id": &app_id, "received_at": { "$gte": since } })
+        .limit(LIMIT as i64)
+        .await
+        .map_err(db_error)?;
+    let (mut total, mut matched) = (0u64, 0u64);
+    while let Some(row) = cursor.try_next().await.map_err(db_error)? {
+        total += 1;
+        if super::conditions::evaluate(&request.expression, &remote_config::device_context(&row)).unwrap_or(false) {
+            matched += 1;
+        }
+    }
+    let percent = if total == 0 { Json::Null } else { json!((matched as f64 * 1000.0 / total as f64).round() / 10.0) };
+    ok(json!({ "app_id": app_id, "days": days, "installations": total, "matched": matched, "percent": percent, "sampled": total as usize >= LIMIT }))
 }
 
 async fn put_template(

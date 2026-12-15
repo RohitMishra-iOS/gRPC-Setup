@@ -37,7 +37,7 @@ use std::collections::{BTreeMap, HashMap};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use mongodb::bson::{self, doc, DateTime, Document};
+use mongodb::bson::{self, doc, Bson, DateTime, Document};
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::Value as Json;
 use tonic::metadata::MetadataValue;
@@ -667,6 +667,7 @@ pub async fn fetch_config(state: &AppState, meta: &RequestMeta, request: FetchCo
     };
     if !request.is_realtime_check {
         log_fetch(state, &context.app_id, &context.installation_id);
+        remember_device(state, &ctx);
     }
     let Some(stored) = stored else {
         return Ok(FetchConfigResponse { state: FetchState::NoTemplate as i32, ..Default::default() });
@@ -707,6 +708,40 @@ fn log_fetch(state: &AppState, app_id: &str, installation_id: &str) {
             eprintln!("[RemoteConfig] could not log fetch: {err}");
         }
     });
+}
+
+/// Keeps this installation's latest targeting context (one row per install, 30-day TTL), so the
+/// console can list apps / languages / countries with counts and estimate how many devices a
+/// condition matches — like Firebase's "Define a new condition" dialog.
+fn remember_device(state: &AppState, ctx: &EvalContext) {
+    let collection = state.db.rc_devices.clone();
+    let map = |m: &HashMap<String, String>| m.iter().map(|(k, v)| (k.clone(), Bson::String(v.clone()))).collect::<Document>();
+    let filter = doc! { "app_id": &ctx.app_id, "installation_id": &ctx.installation_id };
+    let update = doc! { "$set": {
+        "user_id": &ctx.user_id, "bundle_id": &ctx.bundle_id, "platform": ctx.platform.to_lowercase(),
+        "app_version": &ctx.app_version, "app_build": &ctx.app_build, "os_version": &ctx.os_version,
+        "device_model": &ctx.device_model, "locale": &ctx.locale, "language": &ctx.language,
+        "country": ctx.country.to_uppercase(), "user_properties": map(&ctx.user_properties),
+        "custom_signals": map(&ctx.custom_signals), "received_at": DateTime::now(),
+    } };
+    tokio::spawn(async move {
+        let options = mongodb::options::UpdateOptions::builder().upsert(true).build();
+        if let Err(err) = collection.update_one(filter, update).with_options(options).await {
+            eprintln!("[RemoteConfig] could not record device context: {err}");
+        }
+    });
+}
+
+/// Rebuilds an evaluation context from an `rc_devices` row.
+pub fn device_context(d: &Document) -> EvalContext {
+    let s = |k: &str| d.get_str(k).unwrap_or_default().to_string();
+    let m = |k: &str| d.get_document(k).map(|doc| doc.iter().filter_map(|(k, v)| v.as_str().map(|v| (k.clone(), v.to_string()))).collect()).unwrap_or_default();
+    EvalContext {
+        app_id: s("app_id"), installation_id: s("installation_id"), user_id: s("user_id"), bundle_id: s("bundle_id"),
+        platform: s("platform"), app_version: s("app_version"), app_build: s("app_build"), os_version: s("os_version"),
+        device_model: s("device_model"), locale: s("locale"), language: s("language"), country: s("country"),
+        user_properties: m("user_properties"), custom_signals: m("custom_signals"), now_ms: None,
+    }
 }
 
 pub fn eval_context(request: &FetchConfigRequest) -> EvalContext {

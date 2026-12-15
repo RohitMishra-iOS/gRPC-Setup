@@ -310,7 +310,18 @@ Templates are JSON, versioned, and immutable. The newest version is served. Exam
   in-app default applies.
 * Condition fields: `app_version`, `app_build`, `os_version`, `device_model`, `platform`,
   `country`, `language`, `locale`, `app_id`, `bundle_id`, `user_id`, `installation_id`,
-  `user_property`, `custom_signal`, `percent`, `time`.
+  `user_property`, `custom_signal`, `percent`, `time`, `first_open`.
+* `first_open` (3.4): when the install first opened the app —
+  `{"first_open": {"within_days": 7}}` or `{"first_open": {"after": "…", "before": "…"}}` (RFC 3339).
+  It reads the `first_open_time` user property (ms) that the iOS (2.4+) and Android SDKs send with
+  every fetch; installs without it never match.
+* **Condition builder data (3.4):** every full fetch upserts one `rc_devices` row per installation
+  with its targeting context (platform, bundle id, versions, language, country, user-property and
+  custom-signal values; 30-day TTL). `GET …/targets` lists apps (bundle id + platform, with
+  versions and builds), platforms, languages and countries with install counts, and the property /
+  signal names seen; `POST …/estimate` evaluates a condition against those installs and returns
+  the matching share — the console's "Define a new condition" dialog uses both.
+  Test: `python3 tests/e2e_rc_targeting.py`.
 * Operators: `eq ne in not_in gt gte lt lte contains prefix exists`. Version strings compare
   numerically (`2.10.0 > 2.9.1`).
 * Experiments assign variants by a stable hash of the installation, so each device stays in its
@@ -339,6 +350,9 @@ curl -H "$H" "$B/admin/remote-config/dmart-ready-ios/versions"
 curl -H "$H" "$B/admin/remote-config/dmart-ready-ios/versions/3"          # one version's template
 curl -H "$H" "$B/admin/remote-config/dmart-ready-ios/fetch-stats?hours=24" # fetch counts for the console
 curl -X POST -H "$H" "$B/admin/remote-config/dmart-ready-ios/rollback/3?notify=true&by=Rohit"
+curl -H "$H" "$B/admin/remote-config/dmart-ready-ios/targets?days=30"      # apps, languages, countries + counts
+curl -X POST -H "$H" -H 'content-type: application/json' "$B/admin/remote-config/dmart-ready-ios/estimate" \
+     -d '{"expression": {"all": [{"platform": {"in": ["ios"]}}, {"app_version": {"gte": "3.4.0"}}]}}'
 curl -X POST -H "$H" -H 'content-type: application/json' "$B/admin/remote-config/dmart-ready-ios/preview" \
      -d '{"context": {"country": "IN", "app_version": "2.1.0", "user_properties": {"membership_tier": "gold"}}}'
 
