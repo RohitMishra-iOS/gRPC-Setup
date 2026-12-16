@@ -352,6 +352,25 @@ config file for its SDK:
 | Web | `const dmConfig = {…}` | the JS SDK |
 | Flutter | `lib/dm_options.dart` | `DefaultDMOptions.currentPlatform` |
 
+**Config file keys (3.6)** — Firebase's names where the meaning is the same:
+
+| DMService-Info.plist | dm-services.json | web / Flutter | Firebase equivalent |
+|---|---|---|---|
+| `API_KEY` | `client[].api_key[0].current_key` | `apiKey` | `API_KEY` |
+| `PROJECT_ID` (= `DMOptions.appId`) | `project_info.project_id` | `projectId` | `PROJECT_ID` |
+| `DM_APP_ID` (the registered app) | `client[].client_info.dm_app_id` | `appId` | `GOOGLE_APP_ID` / `mobilesdk_app_id` |
+| `BUNDLE_ID` | `client_info.android_client_info.package_name` | `iosBundleId` / `androidPackageName` | `BUNDLE_ID` / `package_name` |
+| `STORAGE_BUCKET` | `project_info.storage_bucket` | `storageBucket` | `STORAGE_BUCKET` |
+| `SERVER_URL` | `project_info.server_url` | `serverUrl` | (`DATABASE_URL`) |
+| `IS_<SERVICE>_ENABLED` | `client[].services.<service>_service.enabled` | — | `IS_*_ENABLED` / `services` |
+| `PLIST_VERSION` | `configuration_version` | — | same |
+| — | `client[].certificate_hash` (SHA-1s) | — | `oauth_client[].android_info.certificate_hash` |
+
+Services: analytics, crashlytics, performance, remote_config, messaging (all on by default; switch
+per app with `PATCH …/apps/<id>` `{"services": {"messaging": false}}` or in the console's Your apps).
+Firebase keys with no DM counterpart (CLIENT_ID, REVERSED_CLIENT_ID, GCM_SENDER_ID, ads / app
+invite / sign-in flags) are left out. The SDKs still read 3.5 files (APP_ID, REGISTERED_APP_ID).
+
 The files carry the project's `DM_API_KEYS` key and the server URL: `DM_PUBLIC_URL` when set
 (recommended in production), otherwise the scheme + host the admin request arrived on.
 Registration is a console catalogue: the SDKs are still authorised by the project's API key, and

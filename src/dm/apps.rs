@@ -5,7 +5,8 @@
 //! or a web app (nickname). Unity and Flutter register Apple / Android / web apps too, marked with
 //! their framework. Each registered app gets an id and a config file for its SDK:
 //!
-//!     Apple    DMService-Info.plist   (DMOptions.defaultOptions() reads it)
+//!     Apple    DMService-Info.plist   (DMOptions.defaultOptions() reads it; Firebase key names where
+//!                                     they mean the same: API_KEY, PROJECT_ID, BUNDLE_ID, …)
 //!     Android  dm-services.json       (DMOptions.fromAssets(context) reads it, from app/src/main/assets)
 //!     Web      a JS config object
 //!     Flutter  lib/dm_options.dart    (one file for the Flutter app's iOS / Android / web apps)
@@ -42,6 +43,18 @@ pub fn router() -> Router<AppState> {
 }
 
 const PLATFORMS: [&str; 3] = ["ios", "android", "web"];
+/// SDK services a config file can switch on / off (Firebase's IS_*_ENABLED flags).
+pub const SERVICES: [&str; 5] = ["analytics", "crashlytics", "performance", "remote_config", "messaging"];
+
+fn default_services() -> Document {
+    SERVICES.iter().map(|s| (s.to_string(), Bson::Boolean(true))).collect()
+}
+
+/// The app's services, all on unless switched off (apps registered before 3.6 have none stored).
+fn services_of(app: &Document) -> Vec<(&'static str, bool)> {
+    let stored = app.get_document("services").ok();
+    SERVICES.iter().map(|s| (*s, stored.and_then(|d| d.get_bool(s).ok()).unwrap_or(true))).collect()
+}
 const FRAMEWORKS: [&str; 3] = ["native", "unity", "flutter"];
 
 #[derive(Deserialize)]
@@ -119,6 +132,8 @@ fn public(mut row: Document) -> Json {
     if let Some(id) = row.remove("_id") {
         row.insert("id", id);
     }
+    let services: Document = services_of(&row).into_iter().map(|(k, v)| (k.to_string(), Bson::Boolean(v))).collect();
+    row.insert("services", services);
     // Dates as plain ISO 8601 strings, not {"$date": …}.
     for key in ["created_at", "updated_at"] {
         if let Ok(date) = row.get_datetime(key) {
@@ -146,6 +161,7 @@ async fn register(State(state): State<AppState>, Path(project): Path<String>, Ax
     let mut row = doc! {
         "_id": new_app_id(&platform), "project": &project, "platform": &platform, "framework": &framework,
         "nickname": &nickname, "created_at": now, "updated_at": now, "created_by": trimmed(&body.by),
+        "services": default_services(),
     };
     match platform.as_str() {
         "ios" => {
@@ -203,6 +219,9 @@ struct UpdateRequest {
     /// Replaces the list of SHA-1 certificate fingerprints (android).
     #[serde(default)]
     sha1: Option<Vec<String>>,
+    /// Turns SDK services on / off in this app's config file, e.g. {"messaging": false}.
+    #[serde(default)]
+    services: Option<std::collections::HashMap<String, bool>>,
 }
 
 async fn update(State(state): State<AppState>, Path((project, id)): Path<(String, String)>, AxumJson(body): AxumJson<UpdateRequest>) -> ApiResult {
@@ -212,6 +231,14 @@ async fn update(State(state): State<AppState>, Path((project, id)): Path<(String
     };
     let platform = existing.get_str("platform").unwrap_or_default();
     let mut set = doc! { "updated_at": DateTime::now() };
+    if let Some(services) = &body.services {
+        for (name, on) in services {
+            if !SERVICES.contains(&name.as_str()) {
+                return Err(error(StatusCode::BAD_REQUEST, &format!("unknown service '{name}' (use {})", SERVICES.join(", "))));
+            }
+            set.insert(format!("services.{name}"), *on);
+        }
+    }
     if let Some(nickname) = body.nickname.as_deref().map(str::trim) {
         if nickname.is_empty() && platform == "web" {
             return Err(error(StatusCode::BAD_REQUEST, "App nickname is required for a web app"));
@@ -281,51 +308,61 @@ fn xml(text: &str) -> String {
     text.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;").replace('"', "&quot;")
 }
 
+/// DMService-Info.plist — the DM version of GoogleService-Info.plist. Keys that mean the same
+/// thing keep Firebase's names (API_KEY, PROJECT_ID, BUNDLE_ID, STORAGE_BUCKET, PLIST_VERSION,
+/// IS_*_ENABLED); DM_APP_ID is GOOGLE_APP_ID's counterpart and SERVER_URL is the DM server.
 fn plist(c: &Common, app: &Document) -> String {
     let s = |k: &str| app.get_str(k).unwrap_or_default().to_string();
     let entry = |k: &str, v: &str| format!("\t<key>{k}</key>\n\t<string>{}</string>\n", xml(v));
+    let flag = |k: &str, on: bool| format!("\t<key>{k}</key>\n\t<{}/>\n", if on { "true" } else { "false" });
     let mut body = String::new();
     body += &entry("API_KEY", &c.api_key);
-    body += &entry("SERVER_URL", &c.server_url);
-    body += &entry("APP_ID", &c.project);
-    body += &entry("REGISTERED_APP_ID", &s("_id"));
-    body += &entry("BUNDLE_ID", &s("bundle_id"));
-    if !s("app_store_id").is_empty() {
-        body += &entry("APP_STORE_ID", &s("app_store_id"));
-    }
-    body += &entry("STORAGE_BUCKET", "default");
     body += &entry("PLIST_VERSION", "1");
-    body += "\t<key>IS_ANALYTICS_ENABLED</key>\n\t<true/>\n";
+    body += &entry("BUNDLE_ID", &s("bundle_id"));
+    body += &entry("PROJECT_ID", &c.project);
+    body += &entry("STORAGE_BUCKET", "default");
+    for (service, on) in services_of(app) {
+        body += &flag(&format!("IS_{}_ENABLED", service.to_uppercase()), on);
+    }
+    body += &entry("DM_APP_ID", &s("_id"));
+    body += &entry("SERVER_URL", &c.server_url);
     format!(
         "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n<plist version=\"1.0\">\n<dict>\n{body}</dict>\n</plist>\n"
     )
 }
 
+fn services_object(app: &Document) -> Json {
+    Json::Object(services_of(app).into_iter().map(|(k, on)| (format!("{k}_service"), json!({ "enabled": on }))).collect())
+}
+
+/// dm-services.json — laid out like google-services.json (project_info + client[]).
 fn services_json(c: &Common, app: &Document) -> String {
     let sha1: Vec<String> = app.get_array("sha1").map(|a| a.iter().filter_map(|v| v.as_str().map(str::to_string)).collect()).unwrap_or_default();
     let value = json!({
-        "project_info": { "app_id": c.project, "server_url": c.server_url, "storage_bucket": "default" },
+        "project_info": { "project_id": c.project, "server_url": c.server_url, "storage_bucket": "default" },
         "client": [{
             "client_info": {
-                "registered_app_id": app.get_str("_id").unwrap_or_default(),
-                "package_name": app.get_str("package_name").unwrap_or_default(),
+                "dm_app_id": app.get_str("_id").unwrap_or_default(),
+                "android_client_info": { "package_name": app.get_str("package_name").unwrap_or_default() },
             },
-            "api_key": c.api_key,
-            "certificate_sha1": sha1,
+            "api_key": [{ "current_key": c.api_key }],
+            "certificate_hash": sha1,
+            "services": services_object(app),
         }],
         "configuration_version": "1",
     });
     serde_json::to_string_pretty(&value).unwrap() + "\n"
 }
 
+/// The web config object — like firebaseConfig (apiKey, projectId, storageBucket, appId).
 fn web_config(c: &Common, app: &Document) -> String {
     format!(
-        "// DM web app \"{}\"\nconst dmConfig = {{\n  appId: {},\n  apiKey: {},\n  serverUrl: {},\n  registeredAppId: {},\n  storageBucket: \"default\",\n}};\n",
+        "// DM web app \"{}\"\nconst dmConfig = {{\n  apiKey: {},\n  projectId: {},\n  storageBucket: \"default\",\n  appId: {},\n  serverUrl: {},\n}};\n",
         app.get_str("nickname").unwrap_or_default(),
-        json!(c.project),
         json!(c.api_key),
-        json!(c.server_url),
+        json!(c.project),
         json!(app.get_str("_id").unwrap_or_default()),
+        json!(c.server_url),
     )
 }
 
@@ -366,12 +403,12 @@ async fn flutter_config(State(state): State<AppState>, Path(project): Path<Strin
     let mut has_web = false;
     for app in &apps {
         let platform = app.get_str("platform").unwrap_or_default();
-        let (name, case) = match platform {
-            "ios" => ("ios", "      case TargetPlatform.iOS:\n        return ios;\n"),
-            "android" => ("android", "      case TargetPlatform.android:\n        return android;\n"),
+        let (name, case, extra) = match platform {
+            "ios" => ("ios", "      case TargetPlatform.iOS:\n        return ios;\n", format!("    iosBundleId: {},\n", q(app.get_str("bundle_id").unwrap_or_default()))),
+            "android" => ("android", "      case TargetPlatform.android:\n        return android;\n", format!("    androidPackageName: {},\n", q(app.get_str("package_name").unwrap_or_default()))),
             _ => {
                 has_web = true;
-                ("web", "")
+                ("web", "", String::new())
             }
         };
         if getters.contains(&format!("DMOptions {name} ")) {
@@ -379,13 +416,13 @@ async fn flutter_config(State(state): State<AppState>, Path(project): Path<Strin
         }
         cases += case;
         getters += &format!(
-            "\n  static const DMOptions {name} = DMOptions(\n    appId: {},\n    apiKey: {},\n    serverUrl: {},\n    registeredAppId: {},\n    bundleId: {},\n    storageBucket: 'default',\n  );\n",
-            q(&c.project), q(&c.api_key), q(&c.server_url), q(app.get_str("_id").unwrap_or_default()), q(app.get_str("bundle_id").unwrap_or_default()),
+            "\n  static const DMOptions {name} = DMOptions(\n    apiKey: {},\n    appId: {},\n    projectId: {},\n    storageBucket: 'default',\n    serverUrl: {},\n{extra}  );\n",
+            q(&c.api_key), q(app.get_str("_id").unwrap_or_default()), q(&c.project), q(&c.server_url),
         );
     }
     let web_branch = if has_web { "    if (kIsWeb) return web;\n" } else { "    if (kIsWeb) {\n      throw UnsupportedError('No web app is registered for this Flutter app.');\n    }\n" };
     let content = format!(
-        "// Generated by DM Console for project \"{project}\". Do not edit by hand: register more apps\n// in the console and download this file again.\n\nimport 'package:flutter/foundation.dart' show defaultTargetPlatform, kIsWeb, TargetPlatform;\n\nclass DMOptions {{\n  const DMOptions({{required this.appId, required this.apiKey, required this.serverUrl, required this.registeredAppId, required this.bundleId, required this.storageBucket}});\n  final String appId;\n  final String apiKey;\n  final String serverUrl;\n  final String registeredAppId;\n  final String bundleId;\n  final String storageBucket;\n}}\n\nclass DefaultDMOptions {{\n  static DMOptions get currentPlatform {{\n{web_branch}    switch (defaultTargetPlatform) {{\n{cases}      default:\n        throw UnsupportedError('DefaultDMOptions are not configured for $defaultTargetPlatform.');\n    }}\n  }}\n{getters}}}\n"
+        "// Generated by DM Console for project \"{project}\". Do not edit by hand: register more apps\n// in the console and download this file again.\n\nimport 'package:flutter/foundation.dart' show defaultTargetPlatform, kIsWeb, TargetPlatform;\n\n/// Like FirebaseOptions: apiKey, appId (this platform's app), projectId, storageBucket, plus the DM serverUrl.\nclass DMOptions {{\n  const DMOptions({{required this.apiKey, required this.appId, required this.projectId, required this.storageBucket, required this.serverUrl, this.iosBundleId, this.androidPackageName}});\n  final String apiKey;\n  final String appId;\n  final String projectId;\n  final String storageBucket;\n  final String serverUrl;\n  final String? iosBundleId;\n  final String? androidPackageName;\n}}\n\nclass DefaultDMOptions {{\n  static DMOptions get currentPlatform {{\n{web_branch}    switch (defaultTargetPlatform) {{\n{cases}      default:\n        throw UnsupportedError('DefaultDMOptions are not configured for $defaultTargetPlatform.');\n    }}\n  }}\n{getters}}}\n"
     );
     ok(json!({ "filename": "dm_options.dart", "mime": "text/x-dart", "content": content, "api_key_missing": c.api_key.is_empty(), "server_url": c.server_url }))
 }

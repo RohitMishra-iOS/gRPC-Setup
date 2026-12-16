@@ -28,15 +28,25 @@ apps = requests.get(U, headers=A).json()["apps"]; check("list in registration or
 
 f = requests.get(f"{U}/{ios['id']}/config", headers=A).json()
 pl = plistlib.loads(f["content"].encode())
-check("DMService-Info.plist", f["filename"] == "DMService-Info.plist" and pl["APP_ID"] == P and pl["BUNDLE_ID"] == "in.dmart" and pl["REGISTERED_APP_ID"] == ios["id"] and pl["SERVER_URL"].startswith("http") and pl["APP_STORE_ID"] == "1234567890", pl)
+check("DMService-Info.plist (Firebase-style keys)", f["filename"] == "DMService-Info.plist" and pl["PROJECT_ID"] == P and pl["BUNDLE_ID"] == "in.dmart" and pl["DM_APP_ID"] == ios["id"]
+      and pl["SERVER_URL"].startswith("http") and pl["PLIST_VERSION"] == "1" and pl["STORAGE_BUCKET"] == "default" and "API_KEY" in pl
+      and all(pl[f"IS_{s}_ENABLED"] is True for s in ["ANALYTICS", "CRASHLYTICS", "PERFORMANCE", "REMOTE_CONFIG", "MESSAGING"]), pl)
+check("plist key order like GoogleService-Info", list(pl.keys())[:5] == ["API_KEY", "PLIST_VERSION", "BUNDLE_ID", "PROJECT_ID", "STORAGE_BUCKET"], list(pl.keys()))
 f = requests.get(f"{U}/{android['id']}/config", headers=A).json(); js = json.loads(f["content"])
-check("dm-services.json", f["filename"] == "dm-services.json" and js["project_info"]["app_id"] == P and js["client"][0]["client_info"]["package_name"] == "in.dmart" and js["client"][0]["certificate_sha1"] == android["sha1"], js)
+cl = js["client"][0]
+check("dm-services.json (google-services layout)", f["filename"] == "dm-services.json" and js["project_info"]["project_id"] == P and cl["client_info"]["dm_app_id"] == android["id"]
+      and cl["client_info"]["android_client_info"]["package_name"] == "in.dmart" and cl["certificate_hash"] == android["sha1"] and "current_key" in cl["api_key"][0]
+      and cl["services"]["messaging_service"]["enabled"] is True, js)
 open("/tmp/dm-services.json", "w").write(f["content"])
-f = requests.get(f"{U}/{web['id']}/config", headers=A).json(); check("web config", "const dmConfig" in f["content"] and P in f["content"], f)
+f = requests.get(f"{U}/{web['id']}/config", headers=A).json(); check("web config (firebaseConfig keys)", all(k in f["content"] for k in ["apiKey:", "projectId:", "storageBucket:", "appId:", "serverUrl:"]) and web["id"] in f["content"], f)
 f = requests.get(f"{B}/admin/projects/{P}/flutter-config", params={"ids": f"{fl_a['id']},{fl_i['id']}"}, headers=A).json()
-check("dm_options.dart", f["filename"] == "dm_options.dart" and "static const DMOptions android" in f["content"] and "static const DMOptions ios" in f["content"] and "TargetPlatform.iOS" in f["content"], f.get("content", f)[:300])
+check("dm_options.dart", f["filename"] == "dm_options.dart" and "static const DMOptions android" in f["content"] and "iosBundleId: \"in.dmart.flutter\"" in f["content"] and "androidPackageName: \"in.dmart.flutter\"" in f["content"] and "projectId:" in f["content"], f.get("content", f)[:300])
 r = requests.patch(f"{U}/{android['id']}", json={"nickname": "Android prod", "sha1": ["da39a3ee5e6b4b0d3255bfef95601890afd80709", "DA:39:A3:EE:5E:6B:4B:0D:32:55:BF:EF:95:60:18:90:AF:D8:07:09", "0000000000000000000000000000000000000000"]}, headers=A)
 check("edit nickname + SHA-1 list (deduped)", r.ok and r.json()["app"]["nickname"] == "Android prod" and len(r.json()["app"]["sha1"]) == 2, r.text)
+r = requests.patch(f"{U}/{ios['id']}", json={"services": {"messaging": False, "performance": False}}, headers=A)
+pl = plistlib.loads(requests.get(f"{U}/{ios['id']}/config", headers=A).json()["content"].encode())
+check("switch services off → IS_*_ENABLED false", r.ok and r.json()["app"]["services"]["messaging"] is False and pl["IS_MESSAGING_ENABLED"] is False and pl["IS_PERFORMANCE_ENABLED"] is False and pl["IS_ANALYTICS_ENABLED"] is True, (r.text, pl))
+r = requests.patch(f"{U}/{ios['id']}", json={"services": {"ads": True}}, headers=A); check("unknown service → 400", r.status_code == 400, r.text)
 r = requests.patch(f"{U}/{ios['id']}", json={"sha1": ["x"]}, headers=A); check("SHA-1 on Apple app → 400", r.status_code == 400, r.text)
 r = requests.delete(f"{U}/{web['id']}", headers=A); check("delete", r.ok and requests.get(f"{U}/{web['id']}/config", headers=A).status_code == 404, r.text)
 r = requests.get(U, headers={}); check("admin key required", r.status_code in (401, 403), r.status_code)
