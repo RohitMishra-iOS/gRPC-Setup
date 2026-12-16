@@ -29,6 +29,12 @@ r = fetch("macos", ios_id); check("macOS uses the Apple registration", r.ok, (r.
 r = fetch("web", "whatever"); check("web clients aren't checked", r.ok, (r.status_code, r.text[:200]))
 requests.delete(f"{B}/admin/projects/{P}/apps/{app['id']}", headers=A)
 r = fetch("ios", ios_id); check("deleted → refused again", r.status_code == 403, r.status_code)
+D = f"{B}/admin/projects/{P}/unregistered-apps/ios/{ios_id}"
+r = requests.delete(D, headers=A); check("decline an unregistered app", r.ok and r.json()["declined"]["bundle_id"] == ios_id, (r.status_code, r.text[:200]))
+r = fetch("ios", ios_id); check("declined → still refused", r.status_code == 403, r.status_code)
+u = requests.get(f"{B}/admin/projects/{P}/unregistered-apps", headers=A).json()["apps"]
+check("declined → gone from unregistered-apps, retries included", not any(a["bundle_id"] == ios_id for a in u), u[:3])
+r = requests.delete(f"{B}/admin/projects/{P}/unregistered-apps/ios/in.dmart.never{RUN}", headers=A); check("decline unknown app → 404", r.status_code == 404, r.status_code)
 r = requests.put(R, json={"require_registered_apps": False}, headers=A); r2 = fetch("ios", ios_id)
 check("turned off for the project → allowed", r.ok and r.json()["effective"] is False and r2.ok, (r.text, r2.status_code))
 r = requests.put(R, json={"require_registered_apps": None}, headers=A)

@@ -379,7 +379,8 @@ the project, besides carrying the project's API key. Otherwise the server answer
 `APP_NOT_REGISTERED: …` (HTTP 403); the SDKs log that once and keep queued data on the device, so it
 is delivered after you register the app (no app update needed; lookups are cached for a minute and
 registering clears the cache). Refused apps are listed by `GET …/unregistered-apps` and on the
-console's Project overview with a Register button. Apple platforms (ios / macos / tvos / watchos) use
+console's Project overview with Register and Decline buttons. `DELETE …/unregistered-apps/:platform/:bundle_id`
+(Decline) hides one for good: it stays refused, and its retries don't bring it back to the list. Apple platforms (ios / macos / tvos / watchos) use
 the Apple registrations; web, JVM and server clients aren't checked. The App rule in Remote Config
 conditions matches the same bundle ID / package name.
 

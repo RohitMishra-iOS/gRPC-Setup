@@ -26,14 +26,16 @@
 //! performance, Remote Config, messaging) whose context.bundle_id isn't registered for its platform
 //! in the project is refused with PERMISSION_DENIED "APP_NOT_REGISTERED: …" (HTTP 403 on gRPC-Web /
 //! JSON). The SDKs keep queued data and retry, so it arrives once the app is registered. Refused
-//! apps are listed under GET …/unregistered-apps (the console offers "Register"). Apple platforms
+//! apps are listed under GET …/unregistered-apps (the console offers "Register" and "Decline";
+//! DELETE …/unregistered-apps/:platform/:bundle_id declines one: it stays refused and drops off the
+//! list for good, even as it keeps retrying, until someone registers it). Apple platforms
 //! (ios, macos, tvos, watchos) check the Apple registrations; web, JVM and server clients aren't
 //! checked. Switch it per project with PUT …/registration {"require_registered_apps": false}, or
 //! for every project with DM_REQUIRE_REGISTERED_APPS=false (the per-project setting wins).
 
 use axum::extract::{Path, Query, State};
 use axum::http::{HeaderMap, StatusCode};
-use axum::routing::{get, patch};
+use axum::routing::{delete, get, patch};
 use axum::{Json as AxumJson, Router};
 use futures_util::TryStreamExt;
 use mongodb::bson::{doc, Bson, DateTime, Document};
@@ -51,6 +53,7 @@ pub fn router() -> Router<AppState> {
         .route("/projects/:project/flutter-config", get(flutter_config))
         .route("/projects/:project/registration", get(get_registration).put(put_registration))
         .route("/projects/:project/unregistered-apps", get(unregistered_apps))
+        .route("/projects/:project/unregistered-apps/:platform/:bundle_id", delete(decline_unregistered))
 }
 
 const PLATFORMS: [&str; 3] = ["ios", "android", "web"];
@@ -435,7 +438,7 @@ async fn put_registration(State(state): State<AppState>, Path(project): Path<Str
 }
 
 async fn unregistered_apps(State(state): State<AppState>, Path(project): Path<String>) -> ApiResult {
-    let mut cursor = state.db.unregistered_apps.find(doc! { "project": &project }).sort(doc! { "last_seen": -1 }).limit(50).await.map_err(db_error)?;
+    let mut cursor = state.db.unregistered_apps.find(doc! { "project": &project, "declined": { "$ne": true } }).sort(doc! { "last_seen": -1 }).limit(50).await.map_err(db_error)?;
     let mut apps = Vec::new();
     while let Some(mut row) = cursor.try_next().await.map_err(db_error)? {
         row.remove("_id");
@@ -448,6 +451,25 @@ async fn unregistered_apps(State(state): State<AppState>, Path(project): Path<St
         apps.push(to_json(row));
     }
     ok(json!({ "project": project, "apps": apps }))
+}
+
+/// Declines a refused app: it stays refused (nothing changes for the SDK) and leaves the
+/// unregistered list. The row is kept, flagged, so the app's retries don't bring it back.
+/// Registering the app later deletes the row as usual.
+async fn decline_unregistered(State(state): State<AppState>, Path((project, platform, bundle_id)): Path<(String, String, String)>) -> ApiResult {
+    let result = state
+        .db
+        .unregistered_apps
+        .update_one(
+            doc! { "project": &project, "platform": &platform, "bundle_id": &bundle_id },
+            doc! { "$set": { "declined": true, "declined_at": DateTime::now() } },
+        )
+        .await
+        .map_err(db_error)?;
+    if result.matched_count == 0 {
+        return Err(error(StatusCode::NOT_FOUND, &format!("No unregistered {platform} app {bundle_id} in project {project}")));
+    }
+    ok(json!({ "declined": { "project": project, "platform": platform, "bundle_id": bundle_id } }))
 }
 
 // ── Config files ─────────────────────────────────────────────────────────────
