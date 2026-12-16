@@ -336,6 +336,39 @@ Templates are JSON, versioned, and immutable. The newest version is served. Exam
   the device. A subscribed key missing from a partial answer was removed. Validation: ≤ 500 keys,
   each a valid parameter key, only on real-time checks. Test: `python3 tests/e2e_rc_subscriptions.py`.
 
+
+## App registry (Project overview → Add app) — 3.5
+
+Register the apps of a project (the DM app id in `DMOptions.appId` / `DM_API_KEYS`, e.g.
+`dmart-ready`) like Firebase's "Add app": Apple (bundle ID, nickname, App Store ID), Android
+(package name, nickname, SHA-1 fingerprints), web (nickname), and Unity / Flutter (which register
+Apple / Android / web apps marked with their framework). Each app gets an id (`1:ios:…`) and a
+config file for its SDK:
+
+| Platform | File | Read by |
+|---|---|---|
+| Apple | `DMService-Info.plist` | `DMSDK.configure()` / `DMOptions.defaultOptions()` (iOS SDK 2.5) |
+| Android | `dm-services.json` in `app/src/main/assets/` | `DMApp.initialize(context)` / `DMOptions.fromAssets(context)` (Android SDK 1.5) |
+| Web | `const dmConfig = {…}` | the JS SDK |
+| Flutter | `lib/dm_options.dart` | `DefaultDMOptions.currentPlatform` |
+
+The files carry the project's `DM_API_KEYS` key and the server URL: `DM_PUBLIC_URL` when set
+(recommended in production), otherwise the scheme + host the admin request arrived on.
+Registration is a console catalogue: the SDKs are still authorised by the project's API key, and
+the App rule in Remote Config conditions matches the bundle ID / package name the SDKs report.
+
+```bash
+curl -H "$H" "$B/admin/projects/dmart-ready/apps"
+curl -X POST -H "$H" -H 'content-type: application/json' "$B/admin/projects/dmart-ready/apps" \
+     -d '{"platform": "ios", "bundle_id": "in.dmart", "nickname": "DMart Ready", "app_store_id": "1234567890"}'
+curl -X POST -H "$H" -H 'content-type: application/json' "$B/admin/projects/dmart-ready/apps" \
+     -d '{"platform": "android", "package_name": "in.dmart", "sha1": "DA:39:…"}'
+curl -H "$H" "$B/admin/projects/dmart-ready/apps/<id>/config"          # {filename, mime, content}
+curl -H "$H" "$B/admin/projects/dmart-ready/flutter-config?ids=<id>,<id>"
+```
+Also `PATCH …/apps/<id>` (nickname, app_store_id, sha1 list) and `DELETE …/apps/<id>`.
+Test: `python3 tests/e2e_apps.py`.
+
 ## Admin API
 
 All routes need `x-admin-key: $DM_ADMIN_KEY`.

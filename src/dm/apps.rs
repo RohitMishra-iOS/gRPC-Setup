@@ -1,0 +1,414 @@
+//! App registry — Firebase's "Add app" on the Project overview.
+//!
+//! A project (the DM app id that DMOptions.appId and DM_API_KEYS use, e.g. "dmart-ready") holds
+//! registered apps, one per platform build: an Apple app (bundle ID), an Android app (package name),
+//! or a web app (nickname). Unity and Flutter register Apple / Android / web apps too, marked with
+//! their framework. Each registered app gets an id and a config file for its SDK:
+//!
+//!     Apple    DMService-Info.plist   (DMOptions.defaultOptions() reads it)
+//!     Android  dm-services.json       (DMOptions.fromAssets(context) reads it, from app/src/main/assets)
+//!     Web      a JS config object
+//!     Flutter  lib/dm_options.dart    (one file for the Flutter app's iOS / Android / web apps)
+//!
+//! Routes (admin key):
+//!     GET    /admin/projects/:project/apps                    registered apps
+//!     POST   /admin/projects/:project/apps                    register; body depends on platform
+//!     PATCH  /admin/projects/:project/apps/:id                nickname / App Store ID / SHA-1s
+//!     DELETE /admin/projects/:project/apps/:id
+//!     GET    /admin/projects/:project/apps/:id/config         {filename, mime, content}
+//!     GET    /admin/projects/:project/flutter-config?ids=a,b  {filename: "dm_options.dart", …}
+//!
+//! The config files carry the project's API key (its DM_API_KEYS entry) and the server URL:
+//! DM_PUBLIC_URL when set, otherwise the scheme + host the request came in on.
+
+use axum::extract::{Path, Query, State};
+use axum::http::{HeaderMap, StatusCode};
+use axum::routing::{get, patch};
+use axum::{Json as AxumJson, Router};
+use futures_util::TryStreamExt;
+use mongodb::bson::{doc, Bson, DateTime, Document};
+use serde::Deserialize;
+use serde_json::{json, Value as Json};
+
+use super::admin::{db_error, error, ok, to_json, ApiResult};
+use super::AppState;
+
+pub fn router() -> Router<AppState> {
+    Router::new()
+        .route("/projects/:project/apps", get(list).post(register))
+        .route("/projects/:project/apps/:id", patch(update).delete(remove))
+        .route("/projects/:project/apps/:id/config", get(config_file))
+        .route("/projects/:project/flutter-config", get(flutter_config))
+}
+
+const PLATFORMS: [&str; 3] = ["ios", "android", "web"];
+const FRAMEWORKS: [&str; 3] = ["native", "unity", "flutter"];
+
+#[derive(Deserialize)]
+struct RegisterRequest {
+    platform: String,
+    #[serde(default)]
+    framework: Option<String>,
+    #[serde(default)]
+    nickname: Option<String>,
+    /// Apple bundle ID (ios).
+    #[serde(default)]
+    bundle_id: Option<String>,
+    /// App Store ID, digits only (ios, optional).
+    #[serde(default)]
+    app_store_id: Option<String>,
+    /// Android package name (android).
+    #[serde(default)]
+    package_name: Option<String>,
+    /// Debug signing certificate SHA-1 (android, optional).
+    #[serde(default)]
+    sha1: Option<String>,
+    /// "Also set up Hosting" (web) — recorded only; DM has no hosting product.
+    #[serde(default)]
+    hosting: bool,
+    #[serde(default)]
+    by: Option<String>,
+}
+
+fn trimmed(v: &Option<String>) -> String {
+    v.as_deref().unwrap_or("").trim().to_string()
+}
+
+/// Apple: letters, digits, hyphens and periods (Apple's rule for bundle IDs).
+pub fn valid_bundle_id(v: &str) -> bool {
+    !v.is_empty() && v.len() <= 155 && v.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '.') && !v.starts_with('.') && !v.ends_with('.')
+}
+
+/// Android: at least two segments, each starting with a letter, then letters / digits / _.
+pub fn valid_package_name(v: &str) -> bool {
+    let parts: Vec<&str> = v.split('.').collect();
+    parts.len() >= 2
+        && v.len() <= 255
+        && parts.iter().all(|p| {
+            let mut chars = p.chars();
+            chars.next().is_some_and(|c| c.is_ascii_alphabetic()) && chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
+        })
+}
+
+/// 40 hex digits, with or without colons → "AA:BB:…" upper case.
+pub fn normalize_sha1(v: &str) -> Option<String> {
+    let hex: String = v.chars().filter(|c| *c != ':' && !c.is_whitespace()).collect();
+    if hex.len() != 40 || !hex.chars().all(|c| c.is_ascii_hexdigit()) {
+        return None;
+    }
+    let upper = hex.to_uppercase();
+    Some(upper.as_bytes().chunks(2).map(|p| std::str::from_utf8(p).unwrap()).collect::<Vec<_>>().join(":"))
+}
+
+fn new_app_id(platform: &str) -> String {
+    let hex = uuid::Uuid::new_v4().simple().to_string();
+    format!("1:{platform}:{}", &hex[..16])
+}
+
+async fn list(State(state): State<AppState>, Path(project): Path<String>) -> ApiResult {
+    let mut cursor = state.db.registered_apps.find(doc! { "project": &project }).sort(doc! { "created_at": 1 }).await.map_err(db_error)?;
+    let mut apps = Vec::new();
+    while let Some(row) = cursor.try_next().await.map_err(db_error)? {
+        apps.push(public(row));
+    }
+    ok(json!({ "project": project, "apps": apps }))
+}
+
+/// Row → API shape (`id` instead of `_id`).
+fn public(mut row: Document) -> Json {
+    if let Some(id) = row.remove("_id") {
+        row.insert("id", id);
+    }
+    // Dates as plain ISO 8601 strings, not {"$date": …}.
+    for key in ["created_at", "updated_at"] {
+        if let Ok(date) = row.get_datetime(key) {
+            let text = date.try_to_rfc3339_string().unwrap_or_default();
+            row.insert(key, text);
+        }
+    }
+    to_json(row)
+}
+
+async fn register(State(state): State<AppState>, Path(project): Path<String>, AxumJson(body): AxumJson<RegisterRequest>) -> ApiResult {
+    let platform = body.platform.trim().to_lowercase();
+    if !PLATFORMS.contains(&platform.as_str()) {
+        return Err(error(StatusCode::BAD_REQUEST, "platform must be ios, android or web"));
+    }
+    let framework = body.framework.as_deref().unwrap_or("native").trim().to_lowercase();
+    if !FRAMEWORKS.contains(&framework.as_str()) || (framework == "unity" && platform == "web") {
+        return Err(error(StatusCode::BAD_REQUEST, "framework must be native, unity (ios / android) or flutter"));
+    }
+    let nickname = trimmed(&body.nickname);
+    if nickname.chars().count() > 100 {
+        return Err(error(StatusCode::BAD_REQUEST, "App nickname must be at most 100 characters"));
+    }
+    let now = DateTime::now();
+    let mut row = doc! {
+        "_id": new_app_id(&platform), "project": &project, "platform": &platform, "framework": &framework,
+        "nickname": &nickname, "created_at": now, "updated_at": now, "created_by": trimmed(&body.by),
+    };
+    match platform.as_str() {
+        "ios" => {
+            let bundle_id = trimmed(&body.bundle_id);
+            if !valid_bundle_id(&bundle_id) {
+                return Err(error(StatusCode::BAD_REQUEST, "Enter a valid Apple bundle ID (letters, digits, hyphens and periods, e.g. in.dmart)"));
+            }
+            let store = trimmed(&body.app_store_id);
+            if !store.is_empty() && (!store.chars().all(|c| c.is_ascii_digit()) || store.len() > 12) {
+                return Err(error(StatusCode::BAD_REQUEST, "App Store ID is the number in your App Store URL (digits only, e.g. 1234567890)"));
+            }
+            row.insert("bundle_id", bundle_id);
+            row.insert("app_store_id", store);
+        }
+        "android" => {
+            let package = trimmed(&body.package_name);
+            if !valid_package_name(&package) {
+                return Err(error(StatusCode::BAD_REQUEST, "Enter a valid Android package name (e.g. in.dmart). It is the applicationId in your app's build.gradle"));
+            }
+            let mut hashes = Vec::new();
+            let sha1 = trimmed(&body.sha1);
+            if !sha1.is_empty() {
+                hashes.push(normalize_sha1(&sha1).ok_or_else(|| error(StatusCode::BAD_REQUEST, "SHA-1 must be 40 hexadecimal characters (colons optional)"))?);
+            }
+            // Same identifier field the SDKs report (context.bundle_id), so conditions match it.
+            row.insert("bundle_id", &package);
+            row.insert("package_name", package);
+            row.insert("sha1", hashes);
+        }
+        _ => {
+            if nickname.is_empty() {
+                return Err(error(StatusCode::BAD_REQUEST, "App nickname is required for a web app"));
+            }
+            row.insert("hosting", body.hosting);
+        }
+    }
+    // One registration per platform + bundle ID / package name in a project.
+    if platform != "web" {
+        let id = row.get_str("bundle_id").unwrap_or_default().to_string();
+        if state.db.registered_apps.find_one(doc! { "project": &project, "platform": &platform, "bundle_id": &id }).await.map_err(db_error)?.is_some() {
+            let what = if platform == "ios" { "bundle ID" } else { "package name" };
+            return Err(error(StatusCode::CONFLICT, &format!("An app with {what} {id} is already registered in this project")));
+        }
+    }
+    state.db.registered_apps.insert_one(&row).await.map_err(db_error)?;
+    ok(json!({ "app": public(row) }))
+}
+
+#[derive(Deserialize)]
+struct UpdateRequest {
+    #[serde(default)]
+    nickname: Option<String>,
+    #[serde(default)]
+    app_store_id: Option<String>,
+    /// Replaces the list of SHA-1 certificate fingerprints (android).
+    #[serde(default)]
+    sha1: Option<Vec<String>>,
+}
+
+async fn update(State(state): State<AppState>, Path((project, id)): Path<(String, String)>, AxumJson(body): AxumJson<UpdateRequest>) -> ApiResult {
+    let filter = doc! { "_id": &id, "project": &project };
+    let Some(existing) = state.db.registered_apps.find_one(filter.clone()).await.map_err(db_error)? else {
+        return Err(error(StatusCode::NOT_FOUND, "app not found"));
+    };
+    let platform = existing.get_str("platform").unwrap_or_default();
+    let mut set = doc! { "updated_at": DateTime::now() };
+    if let Some(nickname) = body.nickname.as_deref().map(str::trim) {
+        if nickname.is_empty() && platform == "web" {
+            return Err(error(StatusCode::BAD_REQUEST, "App nickname is required for a web app"));
+        }
+        set.insert("nickname", nickname);
+    }
+    if let Some(store) = body.app_store_id.as_deref().map(str::trim) {
+        if platform != "ios" || (!store.is_empty() && !store.chars().all(|c| c.is_ascii_digit())) {
+            return Err(error(StatusCode::BAD_REQUEST, "App Store ID applies to Apple apps and is digits only"));
+        }
+        set.insert("app_store_id", store);
+    }
+    if let Some(list) = body.sha1 {
+        if platform != "android" {
+            return Err(error(StatusCode::BAD_REQUEST, "SHA certificate fingerprints apply to Android apps"));
+        }
+        let mut hashes: Vec<String> = Vec::new();
+        for h in list.iter().map(|h| h.trim()).filter(|h| !h.is_empty()) {
+            let n = normalize_sha1(h).ok_or_else(|| error(StatusCode::BAD_REQUEST, &format!("'{h}' is not a SHA-1 (40 hexadecimal characters)")))?;
+            if !hashes.contains(&n) {
+                hashes.push(n);
+            }
+        }
+        set.insert("sha1", hashes);
+    }
+    state.db.registered_apps.update_one(filter.clone(), doc! { "$set": set }).await.map_err(db_error)?;
+    let row = state.db.registered_apps.find_one(filter).await.map_err(db_error)?.unwrap_or(existing);
+    ok(json!({ "app": public(row) }))
+}
+
+async fn remove(State(state): State<AppState>, Path((project, id)): Path<(String, String)>) -> ApiResult {
+    let result = state.db.registered_apps.delete_one(doc! { "_id": &id, "project": &project }).await.map_err(db_error)?;
+    if result.deleted_count == 0 {
+        return Err(error(StatusCode::NOT_FOUND, "app not found"));
+    }
+    ok(json!({ "deleted": id }))
+}
+
+// ── Config files ─────────────────────────────────────────────────────────────
+
+struct Common {
+    project: String,
+    api_key: String,
+    server_url: String,
+}
+
+fn common(state: &AppState, project: &str, headers: &HeaderMap) -> Common {
+    let api_key = state
+        .config
+        .api_keys
+        .iter()
+        .find(|(app, _)| app.as_deref() == Some(project))
+        .or_else(|| state.config.api_keys.iter().find(|(app, _)| app.is_none()))
+        .map(|(_, key)| key.clone())
+        .unwrap_or_default();
+    let server_url = std::env::var("DM_PUBLIC_URL").ok().map(|u| u.trim().trim_end_matches('/').to_string()).filter(|u| !u.is_empty()).unwrap_or_else(|| {
+        let header = |name: &str| headers.get(name).and_then(|v| v.to_str().ok()).map(|v| v.split(',').next().unwrap_or("").trim().to_string());
+        let host = header("x-forwarded-host").or_else(|| header("host")).unwrap_or_else(|| "localhost".into());
+        let local = host.starts_with("localhost") || host.starts_with("127.") || host.starts_with("0.0.0.0");
+        let scheme = header("x-forwarded-proto").unwrap_or_else(|| if local { "http".into() } else { "https".into() });
+        format!("{scheme}://{host}")
+    });
+    Common { project: project.to_string(), api_key, server_url }
+}
+
+fn xml(text: &str) -> String {
+    text.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;").replace('"', "&quot;")
+}
+
+fn plist(c: &Common, app: &Document) -> String {
+    let s = |k: &str| app.get_str(k).unwrap_or_default().to_string();
+    let entry = |k: &str, v: &str| format!("\t<key>{k}</key>\n\t<string>{}</string>\n", xml(v));
+    let mut body = String::new();
+    body += &entry("API_KEY", &c.api_key);
+    body += &entry("SERVER_URL", &c.server_url);
+    body += &entry("APP_ID", &c.project);
+    body += &entry("REGISTERED_APP_ID", &s("_id"));
+    body += &entry("BUNDLE_ID", &s("bundle_id"));
+    if !s("app_store_id").is_empty() {
+        body += &entry("APP_STORE_ID", &s("app_store_id"));
+    }
+    body += &entry("STORAGE_BUCKET", "default");
+    body += &entry("PLIST_VERSION", "1");
+    body += "\t<key>IS_ANALYTICS_ENABLED</key>\n\t<true/>\n";
+    format!(
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n<plist version=\"1.0\">\n<dict>\n{body}</dict>\n</plist>\n"
+    )
+}
+
+fn services_json(c: &Common, app: &Document) -> String {
+    let sha1: Vec<String> = app.get_array("sha1").map(|a| a.iter().filter_map(|v| v.as_str().map(str::to_string)).collect()).unwrap_or_default();
+    let value = json!({
+        "project_info": { "app_id": c.project, "server_url": c.server_url, "storage_bucket": "default" },
+        "client": [{
+            "client_info": {
+                "registered_app_id": app.get_str("_id").unwrap_or_default(),
+                "package_name": app.get_str("package_name").unwrap_or_default(),
+            },
+            "api_key": c.api_key,
+            "certificate_sha1": sha1,
+        }],
+        "configuration_version": "1",
+    });
+    serde_json::to_string_pretty(&value).unwrap() + "\n"
+}
+
+fn web_config(c: &Common, app: &Document) -> String {
+    format!(
+        "// DM web app \"{}\"\nconst dmConfig = {{\n  appId: {},\n  apiKey: {},\n  serverUrl: {},\n  registeredAppId: {},\n  storageBucket: \"default\",\n}};\n",
+        app.get_str("nickname").unwrap_or_default(),
+        json!(c.project),
+        json!(c.api_key),
+        json!(c.server_url),
+        json!(app.get_str("_id").unwrap_or_default()),
+    )
+}
+
+async fn config_file(State(state): State<AppState>, Path((project, id)): Path<(String, String)>, headers: HeaderMap) -> ApiResult {
+    let Some(app) = state.db.registered_apps.find_one(doc! { "_id": &id, "project": &project }).await.map_err(db_error)? else {
+        return Err(error(StatusCode::NOT_FOUND, "app not found"));
+    };
+    let c = common(&state, &project, &headers);
+    let (filename, mime, content) = match app.get_str("platform").unwrap_or_default() {
+        "ios" => ("DMService-Info.plist", "application/x-plist", plist(&c, &app)),
+        "android" => ("dm-services.json", "application/json", services_json(&c, &app)),
+        _ => ("dm-config.js", "text/javascript", web_config(&c, &app)),
+    };
+    ok(json!({ "filename": filename, "mime": mime, "content": content, "api_key_missing": c.api_key.is_empty(), "server_url": c.server_url }))
+}
+
+#[derive(Deserialize)]
+struct FlutterQuery {
+    ids: String,
+}
+
+/// lib/dm_options.dart for a Flutter app's registered iOS / Android / web apps (like
+/// firebase_options.dart from `flutterfire configure`).
+async fn flutter_config(State(state): State<AppState>, Path(project): Path<String>, Query(query): Query<FlutterQuery>, headers: HeaderMap) -> ApiResult {
+    let ids: Vec<Bson> = query.ids.split(',').map(str::trim).filter(|s| !s.is_empty()).map(|s| Bson::String(s.into())).collect();
+    let mut cursor = state.db.registered_apps.find(doc! { "project": &project, "_id": { "$in": ids } }).await.map_err(db_error)?;
+    let mut apps = Vec::new();
+    while let Some(row) = cursor.try_next().await.map_err(db_error)? {
+        apps.push(row);
+    }
+    if apps.is_empty() {
+        return Err(error(StatusCode::NOT_FOUND, "no registered apps with those ids"));
+    }
+    let c = common(&state, &project, &headers);
+    let q = |s: &str| json!(s).to_string().replace('$', "\\$");
+    let mut getters = String::new();
+    let mut cases = String::new();
+    let mut has_web = false;
+    for app in &apps {
+        let platform = app.get_str("platform").unwrap_or_default();
+        let (name, case) = match platform {
+            "ios" => ("ios", "      case TargetPlatform.iOS:\n        return ios;\n"),
+            "android" => ("android", "      case TargetPlatform.android:\n        return android;\n"),
+            _ => {
+                has_web = true;
+                ("web", "")
+            }
+        };
+        if getters.contains(&format!("DMOptions {name} ")) {
+            continue;
+        }
+        cases += case;
+        getters += &format!(
+            "\n  static const DMOptions {name} = DMOptions(\n    appId: {},\n    apiKey: {},\n    serverUrl: {},\n    registeredAppId: {},\n    bundleId: {},\n    storageBucket: 'default',\n  );\n",
+            q(&c.project), q(&c.api_key), q(&c.server_url), q(app.get_str("_id").unwrap_or_default()), q(app.get_str("bundle_id").unwrap_or_default()),
+        );
+    }
+    let web_branch = if has_web { "    if (kIsWeb) return web;\n" } else { "    if (kIsWeb) {\n      throw UnsupportedError('No web app is registered for this Flutter app.');\n    }\n" };
+    let content = format!(
+        "// Generated by DM Console for project \"{project}\". Do not edit by hand: register more apps\n// in the console and download this file again.\n\nimport 'package:flutter/foundation.dart' show defaultTargetPlatform, kIsWeb, TargetPlatform;\n\nclass DMOptions {{\n  const DMOptions({{required this.appId, required this.apiKey, required this.serverUrl, required this.registeredAppId, required this.bundleId, required this.storageBucket}});\n  final String appId;\n  final String apiKey;\n  final String serverUrl;\n  final String registeredAppId;\n  final String bundleId;\n  final String storageBucket;\n}}\n\nclass DefaultDMOptions {{\n  static DMOptions get currentPlatform {{\n{web_branch}    switch (defaultTargetPlatform) {{\n{cases}      default:\n        throw UnsupportedError('DefaultDMOptions are not configured for $defaultTargetPlatform.');\n    }}\n  }}\n{getters}}}\n"
+    );
+    ok(json!({ "filename": "dm_options.dart", "mime": "text/x-dart", "content": content, "api_key_missing": c.api_key.is_empty(), "server_url": c.server_url }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn identifiers() {
+        assert!(valid_bundle_id("in.dmart"));
+        assert!(valid_bundle_id("in.dmart.stg-1"));
+        assert!(!valid_bundle_id("in dmart"));
+        assert!(!valid_bundle_id("in_dmart"));
+        assert!(valid_package_name("in.dmart"));
+        assert!(valid_package_name("com.example.my_app2"));
+        assert!(!valid_package_name("dmart"));
+        assert!(!valid_package_name("in.1dmart"));
+        assert!(!valid_package_name("in.dm-art"));
+        assert_eq!(normalize_sha1("aa bb").as_deref(), None);
+        assert_eq!(
+            normalize_sha1("da39a3ee5e6b4b0d3255bfef95601890afd80709").as_deref(),
+            Some("DA:39:A3:EE:5E:6B:4B:0D:32:55:BF:EF:95:60:18:90:AF:D8:07:09")
+        );
+    }
+}

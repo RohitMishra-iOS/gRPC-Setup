@@ -56,6 +56,7 @@ pub fn router(state: AppState) -> Router<AppState> {
         .route("/remote-config/:app_id/rollback/:version", post(rollback))
         .route("/remote-config/:app_id/preview", post(preview))
         .route("/remote-config/:app_id/targets", get(rc_targets))
+        .merge(super::apps::router())
         .route("/remote-config/:app_id/estimate", post(rc_estimate))
         .route("/messaging/send", post(send))
         .route("/messaging/:app_id/devices", get(device_stats))
@@ -108,7 +109,7 @@ async fn require_admin(State(state): State<AppState>, request: Request, next: Ne
     next.run(request).await
 }
 
-type ApiResult = Result<Response, Response>;
+pub(super) type ApiResult = Result<Response, Response>;
 
 pub(super) fn error(status: StatusCode, message: &str) -> Response {
     (status, AxumJson(json!({ "error": message }))).into_response()

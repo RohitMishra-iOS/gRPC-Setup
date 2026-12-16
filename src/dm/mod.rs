@@ -7,6 +7,7 @@ pub mod admin;
 pub mod admin_analytics;
 pub mod analytics;
 pub mod alerts;
+pub mod apps;
 pub mod apns;
 pub mod conditions;
 pub mod crashlytics;
