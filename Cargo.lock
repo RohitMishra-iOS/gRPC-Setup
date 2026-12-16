@@ -975,7 +975,7 @@ dependencies = [
 
 [[package]]
 name = "grpc-status-server"
-version = "3.6.0"
+version = "3.7.0"
 dependencies = [
  "addr2line",
  "argon2",

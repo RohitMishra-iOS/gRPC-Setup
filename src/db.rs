@@ -42,6 +42,10 @@ pub const RC_FETCHES: &str = "rc_fetches";
 pub const RC_DEVICES: &str = "rc_devices";
 /// Apps registered on the Project overview ("Add app"): Apple / Android / web, per project.
 pub const REGISTERED_APPS: &str = "registered_apps";
+/// iOS / Android apps refused because they aren't registered (console: "Register").
+pub const UNREGISTERED_APPS: &str = "unregistered_apps";
+/// Per-project settings (_id = project), e.g. require_registered_apps.
+pub const PROJECT_SETTINGS: &str = "project_settings";
 pub const ANALYTICS_BATCHES: &str = "analytics_batches";
 pub const ANALYTICS_USERS: &str = "analytics_users";
 pub const SYMBOL_FILES: &str = "symbol_files";
@@ -60,6 +64,8 @@ pub struct Db {
     pub rc_fetches: Collection<Document>,
     pub rc_devices: Collection<Document>,
     pub registered_apps: Collection<Document>,
+    pub unregistered_apps: Collection<Document>,
+    pub project_settings: Collection<Document>,
     /// batch_id → received_at; the idempotency ledger for analytics batches (30-day TTL).
     pub analytics_batches: Collection<Document>,
     /// One document per (app_id, installation_id): first/last seen, user id, properties, session.
@@ -95,6 +101,8 @@ impl Db {
             rc_fetches: database.collection(RC_FETCHES),
             rc_devices: database.collection(RC_DEVICES),
             registered_apps: database.collection(REGISTERED_APPS),
+            unregistered_apps: database.collection(UNREGISTERED_APPS),
+            project_settings: database.collection(PROJECT_SETTINGS),
             analytics_batches: database.collection(ANALYTICS_BATCHES),
             analytics_users: database.collection(ANALYTICS_USERS),
             symbol_files: database.collection(SYMBOL_FILES),
@@ -162,6 +170,7 @@ impl Db {
         index(&self.rc_devices, doc! { "app_id": 1, "received_at": -1 }, "app_received", false).await?;
         ttl(&self.database, &self.rc_devices, 30).await;
         index(&self.registered_apps, doc! { "project": 1, "platform": 1, "bundle_id": 1 }, "project_platform_bundle", false).await?;
+        index(&self.unregistered_apps, doc! { "project": 1, "platform": 1, "bundle_id": 1 }, "project_platform_bundle", true).await?;
         ttl(&self.database, &self.analytics_batches, 30).await;
         index(&self.analytics_users, doc! { "app_id": 1, "installation_id": 1 }, "app_installation_unique", true).await?;
         index(&self.analytics_users, doc! { "app_id": 1, "last_seen": -1 }, "app_last_seen", false).await?;

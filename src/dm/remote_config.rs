@@ -606,6 +606,7 @@ fn subset(entries: &HashMap<String, String>, keys: &std::collections::BTreeSet<S
 pub async fn fetch_config(state: &AppState, meta: &RequestMeta, request: FetchConfigRequest) -> Result<FetchConfigResponse, Status> {
     let context = require_context(request.context.clone(), meta)?;
     authorize(&state.config, meta, &context.app_id)?;
+    crate::dm::apps::check_registered(state, &context).await?;
     validate_fetch(&request).into_status()?;
 
     let limit = if request.is_realtime_check { state.config.rc_realtime_checks_per_hour } else { state.config.rc_fetches_per_hour };

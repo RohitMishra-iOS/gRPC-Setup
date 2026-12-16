@@ -373,8 +373,23 @@ invite / sign-in flags) are left out. The SDKs still read 3.5 files (APP_ID, REG
 
 The files carry the project's `DM_API_KEYS` key and the server URL: `DM_PUBLIC_URL` when set
 (recommended in production), otherwise the scheme + host the admin request arrived on.
-Registration is a console catalogue: the SDKs are still authorised by the project's API key, and
-the App rule in Remote Config conditions matches the bundle ID / package name the SDKs report.
+**Registration is enforced (3.7).** Every iOS / Android SDK call (analytics, crashes, performance,
+Remote Config, messaging) must come from a bundle ID / package name registered for its platform in
+the project, besides carrying the project's API key. Otherwise the server answers PERMISSION_DENIED
+`APP_NOT_REGISTERED: …` (HTTP 403); the SDKs log that once and keep queued data on the device, so it
+is delivered after you register the app (no app update needed; lookups are cached for a minute and
+registering clears the cache). Refused apps are listed by `GET …/unregistered-apps` and on the
+console's Project overview with a Register button. Apple platforms (ios / macos / tvos / watchos) use
+the Apple registrations; web, JVM and server clients aren't checked. The App rule in Remote Config
+conditions matches the same bundle ID / package name.
+
+| Setting | Effect |
+|---|---|
+| `DM_REQUIRE_REGISTERED_APPS` (env, default `true`) | default for every project |
+| `PUT /admin/projects/:project/registration` `{"require_registered_apps": true \| false \| null}` | per project (null = follow the env); console: Your apps → "Only registered apps can connect" |
+
+Before deploying 3.7 to a live project, register its existing apps (or switch the project off), or
+their calls are refused until you do. Test: `python3 tests/e2e_app_registration.py`.
 
 ```bash
 curl -H "$H" "$B/admin/projects/dmart-ready/apps"

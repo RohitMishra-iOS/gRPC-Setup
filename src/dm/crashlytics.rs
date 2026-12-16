@@ -26,6 +26,7 @@ const MAX_REPORTS_PER_CALL: usize = 50;
 pub async fn upload_crash_reports(state: &AppState, meta: &RequestMeta, request: UploadCrashReportsRequest) -> Result<Ack, Status> {
     let context = require_context(request.context, meta)?;
     authorize(&state.config, meta, &context.app_id)?;
+    crate::dm::apps::check_registered(state, &context).await?;
     if request.reports.len() > MAX_REPORTS_PER_CALL {
         return Err(Status::invalid_argument(format!("at most {MAX_REPORTS_PER_CALL} reports per call")));
     }

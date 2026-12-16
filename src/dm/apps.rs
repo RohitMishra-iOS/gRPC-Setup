@@ -21,6 +21,15 @@
 //!
 //! The config files carry the project's API key (its DM_API_KEYS entry) and the server URL:
 //! DM_PUBLIC_URL when set, otherwise the scheme + host the request came in on.
+//!
+//! Registration is enforced (3.7): an iOS / Android SDK request (dm.sdk.v1: analytics, crashes,
+//! performance, Remote Config, messaging) whose context.bundle_id isn't registered for its platform
+//! in the project is refused with PERMISSION_DENIED "APP_NOT_REGISTERED: …" (HTTP 403 on gRPC-Web /
+//! JSON). The SDKs keep queued data and retry, so it arrives once the app is registered. Refused
+//! apps are listed under GET …/unregistered-apps (the console offers "Register"). Apple platforms
+//! (ios, macos, tvos, watchos) check the Apple registrations; web, JVM and server clients aren't
+//! checked. Switch it per project with PUT …/registration {"require_registered_apps": false}, or
+//! for every project with DM_REQUIRE_REGISTERED_APPS=false (the per-project setting wins).
 
 use axum::extract::{Path, Query, State};
 use axum::http::{HeaderMap, StatusCode};
@@ -40,6 +49,8 @@ pub fn router() -> Router<AppState> {
         .route("/projects/:project/apps/:id", patch(update).delete(remove))
         .route("/projects/:project/apps/:id/config", get(config_file))
         .route("/projects/:project/flutter-config", get(flutter_config))
+        .route("/projects/:project/registration", get(get_registration).put(put_registration))
+        .route("/projects/:project/unregistered-apps", get(unregistered_apps))
 }
 
 const PLATFORMS: [&str; 3] = ["ios", "android", "web"];
@@ -207,6 +218,10 @@ async fn register(State(state): State<AppState>, Path(project): Path<String>, Ax
         }
     }
     state.db.registered_apps.insert_one(&row).await.map_err(db_error)?;
+    forget(&project);
+    if platform != "web" {
+        let _ = state.db.unregistered_apps.delete_many(doc! { "project": &project, "platform": &platform, "bundle_id": row.get_str("bundle_id").unwrap_or_default() }).await;
+    }
     ok(json!({ "app": public(row) }))
 }
 
@@ -274,7 +289,165 @@ async fn remove(State(state): State<AppState>, Path((project, id)): Path<(String
     if result.deleted_count == 0 {
         return Err(error(StatusCode::NOT_FOUND, "app not found"));
     }
+    forget(&project);
     ok(json!({ "deleted": id }))
+}
+
+// ── Enforcement ──────────────────────────────────────────────────────────────
+
+use std::collections::HashMap;
+use std::sync::{Mutex, OnceLock};
+// (OnceLock: the lookup cache below.)
+use std::time::{Duration, Instant};
+
+/// Lookups cached for a minute (register / delete clear a project's entries at once).
+const CACHE_TTL: Duration = Duration::from_secs(60);
+
+fn cache() -> &'static Mutex<HashMap<String, (bool, Instant)>> {
+    static CACHE: OnceLock<Mutex<HashMap<String, (bool, Instant)>>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn cached(key: &str) -> Option<bool> {
+    let map = cache().lock().unwrap();
+    map.get(key).filter(|(_, at)| at.elapsed() < CACHE_TTL).map(|(v, _)| *v)
+}
+
+fn remember(key: String, value: bool) {
+    let mut map = cache().lock().unwrap();
+    if map.len() > 10_000 {
+        map.retain(|_, (_, at)| at.elapsed() < CACHE_TTL);
+    }
+    map.insert(key, (value, Instant::now()));
+}
+
+fn forget(project: &str) {
+    let prefix = format!("{project}|");
+    cache().lock().unwrap().retain(|k, _| !k.starts_with(&prefix));
+}
+
+
+async fn project_setting(state: &AppState, project: &str) -> Result<Option<bool>, mongodb::error::Error> {
+    Ok(state.db.project_settings.find_one(doc! { "_id": project }).await?.and_then(|d| d.get_bool("require_registered_apps").ok()))
+}
+
+/// The registry platform a client platform is checked against (None = not checked).
+fn registry_platform(platform: &str) -> Option<&'static str> {
+    match platform.trim().to_lowercase().as_str() {
+        "ios" | "macos" | "tvos" | "watchos" => Some("ios"),
+        "android" => Some("android"),
+        _ => None,
+    }
+}
+
+/// Refuses dm.sdk.v1 calls from iOS / Android apps that aren't registered in the project.
+pub async fn check_registered(state: &AppState, context: &crate::pb_dm::ClientContext) -> Result<(), tonic::Status> {
+    let Some(platform) = registry_platform(&context.platform) else { return Ok(()) };
+    let project = context.app_id.as_str();
+    let mode_key = format!("{project}|mode");
+    let required = match cached(&mode_key) {
+        Some(v) => v,
+        None => match project_setting(state, project).await {
+            Ok(setting) => {
+                let v = setting.unwrap_or(state.config.require_registered_apps);
+                remember(mode_key, v);
+                v
+            }
+            // Database unreachable: don't add an outage of our own; the call fails on storage anyway.
+            Err(e) => {
+                eprintln!("[Apps] registration check skipped (database: {e})");
+                return Ok(());
+            }
+        },
+    };
+    if !required {
+        return Ok(());
+    }
+    let what = if platform == "ios" { "Apple" } else { "Android" };
+    let bundle = context.bundle_id.trim();
+    if bundle.is_empty() {
+        return Err(tonic::Status::permission_denied(format!(
+            "APP_NOT_REGISTERED: this {what} client didn't send its bundle ID / package name (context.bundle_id), so project '{project}' can't check its registration. Update the DM SDK."
+        )));
+    }
+    let key = format!("{project}|{platform}|{bundle}");
+    let registered = match cached(&key) {
+        Some(v) => v,
+        None => {
+            let found = match state.db.registered_apps.find_one(doc! { "project": project, "platform": platform, "bundle_id": bundle }).await {
+                Ok(row) => row.is_some(),
+                Err(e) => {
+                    eprintln!("[Apps] registration check skipped (database: {e})");
+                    return Ok(());
+                }
+            };
+            remember(key, found);
+            if !found {
+                // Remember who tried (once a minute per app, thanks to the cache) for the console.
+                let now = DateTime::now();
+                let _ = state
+                    .db
+                    .unregistered_apps
+                    .update_one(
+                        doc! { "project": project, "platform": platform, "bundle_id": bundle },
+                        doc! {
+                            "$set": { "last_seen": now, "sdk_version": &context.sdk_version, "app_version": &context.app_version },
+                            "$setOnInsert": { "first_seen": now },
+                            "$inc": { "attempts": 1 },
+                        },
+                    )
+                    .upsert(true)
+                    .await;
+            }
+            found
+        }
+    };
+    if registered {
+        return Ok(());
+    }
+    let id = if platform == "ios" { "bundle ID" } else { "package name" };
+    Err(tonic::Status::permission_denied(format!(
+        "APP_NOT_REGISTERED: the {what} app with {id} '{bundle}' isn't registered in project '{project}'. Register it in DM Console → Project overview → Add app, then use its {}.",
+        if platform == "ios" { "DMService-Info.plist" } else { "dm-services.json" }
+    )))
+}
+
+async fn get_registration(State(state): State<AppState>, Path(project): Path<String>) -> ApiResult {
+    let setting = project_setting(&state, &project).await.map_err(db_error)?;
+    let default = state.config.require_registered_apps;
+    ok(json!({ "project": project, "require_registered_apps": setting, "default": default, "effective": setting.unwrap_or(default) }))
+}
+
+#[derive(Deserialize)]
+struct RegistrationRequest {
+    /// true / false, or null to follow DM_REQUIRE_REGISTERED_APPS.
+    require_registered_apps: Option<bool>,
+}
+
+async fn put_registration(State(state): State<AppState>, Path(project): Path<String>, AxumJson(body): AxumJson<RegistrationRequest>) -> ApiResult {
+    let update = match body.require_registered_apps {
+        Some(v) => doc! { "$set": { "require_registered_apps": v, "updated_at": DateTime::now() } },
+        None => doc! { "$unset": { "require_registered_apps": "" } },
+    };
+    state.db.project_settings.update_one(doc! { "_id": &project }, update).upsert(true).await.map_err(db_error)?;
+    forget(&project);
+    get_registration(State(state), Path(project)).await
+}
+
+async fn unregistered_apps(State(state): State<AppState>, Path(project): Path<String>) -> ApiResult {
+    let mut cursor = state.db.unregistered_apps.find(doc! { "project": &project }).sort(doc! { "last_seen": -1 }).limit(50).await.map_err(db_error)?;
+    let mut apps = Vec::new();
+    while let Some(mut row) = cursor.try_next().await.map_err(db_error)? {
+        row.remove("_id");
+        for key in ["first_seen", "last_seen"] {
+            if let Ok(date) = row.get_datetime(key) {
+                let text = date.try_to_rfc3339_string().unwrap_or_default();
+                row.insert(key, text);
+            }
+        }
+        apps.push(to_json(row));
+    }
+    ok(json!({ "project": project, "apps": apps }))
 }
 
 // ── Config files ─────────────────────────────────────────────────────────────

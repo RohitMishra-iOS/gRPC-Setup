@@ -55,6 +55,10 @@ pub struct Config {
     /// DM_EVENTS_REQUIRE_API_KEY=false only while old app versions that send no key are still live
     /// (a key that *is* sent is always checked).
     pub events_require_api_key: bool,
+    /// iOS / Android SDK calls must come from an app registered in the project (DM Console →
+    /// Add app). Default true; DM_REQUIRE_REGISTERED_APPS=false turns it off unless a project sets
+    /// its own (PUT /admin/projects/:project/registration).
+    pub require_registered_apps: bool,
     /// DM_ALLOW_UNAUTHENTICATED=true: run without DM_API_KEYS (no key checks at all). Local
     /// development only; without it the server refuses to start when DM_API_KEYS is unset.
     pub allow_unauthenticated: bool,
@@ -212,6 +216,7 @@ impl Config {
                 .unwrap_or_else(|| std::env::temp_dir().join("dm-dsym-cache")),
             platform: PlatformConfig::from_env(),
             events_require_api_key: !env_nonempty("DM_EVENTS_REQUIRE_API_KEY").is_some_and(|v| v == "false" || v == "0"),
+            require_registered_apps: !env_nonempty("DM_REQUIRE_REGISTERED_APPS").is_some_and(|v| matches!(v.trim().to_lowercase().as_str(), "false" | "0" | "no" | "off")),
             allow_unauthenticated: env_nonempty("DM_ALLOW_UNAUTHENTICATED").is_some_and(|v| v == "true" || v == "1"),
         }
     }

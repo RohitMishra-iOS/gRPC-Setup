@@ -20,7 +20,25 @@ async fn state(fetch_limit: u32) -> AppState {
     config.api_keys = vec![(Some("dmart".into()), "key-dmart".into()), (None, "key-any".into())];
     config.rc_fetches_per_hour = fetch_limit;
     config.apns = None;
+    // These tests use a context without a bundle ID; registration has its own tests below.
+    config.require_registered_apps = false;
     AppState::new(Db::lazy(DEAD_MONGO).await, config).expect("state")
+}
+
+// Registration (server 3.7): a database outage doesn't turn into refused SDK calls (the check steps
+// aside; tests/e2e_app_registration.py covers refusing and admitting against a real MongoDB).
+#[tokio::test]
+async fn registration_check_fails_open_without_database() {
+    let mut config = Config::from_env();
+    config.api_keys = vec![(Some("dmart".into()), "key-dmart".into())];
+    config.apns = None;
+    config.require_registered_apps = true;
+    let s = AppState::new(Db::lazy(DEAD_MONGO).await, config).expect("state");
+    let ctx = ClientContext { app_id: "dmart".into(), installation_id: "i".into(), platform: "ios".into(), ..Default::default() };
+    // Project setting lookup fails (dead MongoDB) → the check steps aside.
+    assert!(crate::dm::apps::check_registered(&s, &ctx).await.is_ok());
+    let web = ClientContext { platform: "web".into(), ..ctx.clone() };
+    assert!(crate::dm::apps::check_registered(&s, &web).await.is_ok());
 }
 
 fn meta(key: Option<&str>) -> RequestMeta {

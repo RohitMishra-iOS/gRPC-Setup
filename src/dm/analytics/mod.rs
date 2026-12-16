@@ -50,6 +50,7 @@ pub struct Checked {
 pub async fn upload_events(state: &AppState, meta: &RequestMeta, mut request: UploadEventsRequest) -> Result<UploadEventsResponse, Status> {
     let context = require_context(request.context.take(), meta)?;
     authorize(&state.config, meta, &context.app_id)?;
+    crate::dm::apps::check_registered(state, &context).await?;
     let now = now_micros();
     let checked = check_request(request, now).map_err(|errors| Status::invalid_argument(errors.join("; ")))?;
     let replaced = replaced_installs(&checked.request);

@@ -15,6 +15,7 @@ const MAX_RECORDS_PER_CALL: usize = 500;
 pub async fn upload_performance(state: &AppState, meta: &RequestMeta, request: UploadPerformanceRequest) -> Result<Ack, Status> {
     let context = require_context(request.context, meta)?;
     authorize(&state.config, meta, &context.app_id)?;
+    crate::dm::apps::check_registered(state, &context).await?;
     if request.records.len() > MAX_RECORDS_PER_CALL {
         return Err(Status::invalid_argument(format!("at most {MAX_RECORDS_PER_CALL} records per call")));
     }

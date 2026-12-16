@@ -17,6 +17,7 @@ use crate::pb_dm::{
 pub async fn register_device(state: &AppState, meta: &RequestMeta, request: RegisterDeviceRequest) -> Result<RegisterDeviceResponse, Status> {
     let context = require_context(request.context, meta)?;
     authorize(&state.config, meta, &context.app_id)?;
+    crate::dm::apps::check_registered(state, &context).await?;
 
     let transport = if request.push_transport.is_empty() { "apns" } else { request.push_transport.as_str() };
     // The transport-specific address of this install, and the field that must be unique per app.
@@ -186,6 +187,7 @@ pub fn new_token() -> String {
 pub async fn update_topic_subscription(state: &AppState, meta: &RequestMeta, request: UpdateTopicSubscriptionRequest) -> Result<Ack, Status> {
     let context = require_context(request.context, meta)?;
     authorize(&state.config, meta, &context.app_id)?;
+    crate::dm::apps::check_registered(state, &context).await?;
     if !is_valid_topic(&request.topic) {
         return Err(Status::invalid_argument(format!("invalid topic '{}'", request.topic)));
     }
@@ -212,6 +214,7 @@ pub async fn update_topic_subscription(state: &AppState, meta: &RequestMeta, req
 pub async fn unregister_device(state: &AppState, meta: &RequestMeta, request: UnregisterDeviceRequest) -> Result<Ack, Status> {
     let context = require_context(request.context, meta)?;
     authorize(&state.config, meta, &context.app_id)?;
+    crate::dm::apps::check_registered(state, &context).await?;
     if !is_registration_token(&request.registration_token) {
         return Err(Status::invalid_argument("registration_token is not a registration token"));
     }
